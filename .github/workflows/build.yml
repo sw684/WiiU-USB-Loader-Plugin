@@ -47,8 +47,6 @@ jobs:
           body: |
             **Install:** unzip to the root of the SD card (puts `WiiUUSBLoader.wps` in `sd:/wiiu/environments/aroma/plugins/`), then power the console off and on.
             See the [WiiU USB Loader README](https://github.com/sw684/WiiU-USB-Loader#installation) for the full setup.
-
-            Proof of concept, provided as-is without warranty of any kind. The code was written by an AI (Anthropic's Claude), directed and tested by @sw684.
           files: |
             ${{ env.ZIP }}
             WiiUUSBLoader.wps
