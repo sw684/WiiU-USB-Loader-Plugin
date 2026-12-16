@@ -27,7 +27,7 @@
 
 WUPS_PLUGIN_NAME("WiiU USB Loader");
 WUPS_PLUGIN_DESCRIPTION("Runs games, updates and DLC from a FAT32 USB drive (usb:/wiiu/games) with the WiiU USB Loader app");
-WUPS_PLUGIN_VERSION("v0.6.1"); // keep in step with the app and the release tag
+WUPS_PLUGIN_VERSION("v0.6.2"); // keep in step with the app and the release tag
 WUPS_PLUGIN_AUTHOR("sw684");
 WUPS_PLUGIN_LICENSE("GPL");
 
@@ -53,7 +53,7 @@ void usbldrInitSaveFixes();            // freespace_hook.cpp
 
 // exit_guard.cpp: late calls on redirected handles while the game exits
 void usbldrExitGuardStart();
-void usbldrExitGuardRequestsExit();
+void usbldrExitGuardEnds();
 
 // aoc_hooks.cpp: the DLC in usb:/wiiu/games/<game>/dlc, answered to the game's nn_aoc calls
 struct UsbldrDlc {
@@ -265,12 +265,9 @@ ON_APPLICATION_START() {
     setUp();
 }
 
-// The game was told to exit: from now on calls on redirected handles can't go fatal (exit_guard.cpp).
-ON_APPLICATION_REQUESTS_EXIT() {
-    usbldrExitGuardRequestsExit();
-}
 
 ON_APPLICATION_ENDS() {
+    usbldrExitGuardEnds(); // before the layers go (exit_guard.cpp)
     cleanup();
     if (sLogInit) {
         WHBLogCafeDeinit();

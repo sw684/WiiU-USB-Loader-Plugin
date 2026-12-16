@@ -35,8 +35,9 @@ alone. Then, for the game named there:
   - `/vol/save` → `sd:/wiiu/usbloader/saves/<title id>`;
 - hooks the `AOC_*` functions of nn_aoc so the game sees the DLC as installed and owned (`src/aoc_hooks.cpp`);
 - fixes save calls that redirected saves get wrong: free space, write-with-position (`src/freespace_hook.cpp`);
-- while the game exits, makes late file calls on redirected files return an error instead of a fatal
-  150-3039 (`src/exit_guard.cpp`): ContentRedirectionModule stops before games like Mario Kart 8 stop streaming.
+- once the game has exited (its `__PPCExit`, before Aroma stops ContentRedirectionModule), completes late file calls
+  on redirected files as "cancelled" instead of letting them reach the real FS, where the unknown handle is always
+  fatal (error 150-3039). Games like Mario Kart 8 are still streaming a movie at that point (`src/exit_guard.cpp`).
 
 `debug/` has diagnostic sources not built by default (file-access trace, USB hang watchdog). Rename one to `.cpp`
 in `src/` to use it.
