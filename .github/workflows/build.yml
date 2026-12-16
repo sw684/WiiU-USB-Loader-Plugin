@@ -16,7 +16,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build
         run: |
@@ -31,7 +31,7 @@ jobs:
           cp WiiUUSBLoader.wps "sd/wiiu/environments/aroma/plugins/"
           (cd sd && zip -r "../WiiUUSBLoader-Plugin-${VERSION}.zip" wiiu)
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: WiiUUSBLoader-Plugin
           path: |
