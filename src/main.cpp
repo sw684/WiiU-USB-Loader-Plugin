@@ -6,6 +6,7 @@
 // The launcher leaves sd:/wiiu/usbloader/pending.txt (line 1: game folder name, line 2: id). The plugin deletes it
 // once used, so an ordinary Daily Log start is never touched.
 // Rule: nothing here that can run on a game thread may log or use printf (newlib reent crash, phase 4 run 11).
+#include "usb_disc.h"
 #include "usb_partition.h"
 
 #include <content_redirection/redirection.h>
@@ -99,7 +100,7 @@ static void cleanup() {
         fatUnmount(USB_DEV);
         // libfat's unmount doesn't call the disc interface's shutdown(), so libmocha kept this process's USB
         // handles in its globals; the next game then reused dead handles and every raw read failed (run 14).
-        Mocha_usb_disc_interface.shutdown();
+        UsbLdr_usb_disc_interface.shutdown();
         sFatMounted = false;
     }
     if (sMochaInit) { Mocha_DeInitLibrary(); sMochaInit = false; }
@@ -162,9 +163,9 @@ static void setUp() {
     if (Mocha_InitLibrary() != MOCHA_RESULT_SUCCESS) { LOG("Mocha_InitLibrary failed"); return; }
     sMochaInit = true;
 
-    const DISC_INTERFACE *usb = &Mocha_usb_disc_interface;
+    const DISC_INTERFACE *usb = &UsbLdr_usb_disc_interface;
     if (!usb->startup() || !usb->isInserted()) { LOG("No USB drive"); cleanup(); return; }
-    if (!fatMount(USB_DEV, usb, findPartitionStart(usb), 8, 64)) {
+    if (!usbMountFat(USB_DEV, usb)) {
         LOG("libfat mount failed");
         usb->shutdown();
         cleanup();
