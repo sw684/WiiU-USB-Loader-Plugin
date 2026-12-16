@@ -28,7 +28,7 @@
 WUPS_PLUGIN_NAME("WiiU USB Loader");
 WUPS_PLUGIN_DESCRIPTION("Runs games, updates and DLC from a FAT32 USB drive (usb:/wiiu/games) with the WiiU USB Loader app");
 WUPS_PLUGIN_VERSION("v0.6");
-WUPS_PLUGIN_AUTHOR("Sean");
+WUPS_PLUGIN_AUTHOR("sw684");
 WUPS_PLUGIN_LICENSE("GPL");
 
 WUPS_USE_WUT_DEVOPTAB(); // gives the plugin fs:/vol/external01 (SD card)
