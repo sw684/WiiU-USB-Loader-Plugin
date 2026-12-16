@@ -1,0 +1,150 @@
+// Diagnostic (updates, Mario Kart 8 v81 froze when a race started, no error): finds where a hang is.
+//  - every open / diropen / stat that reaches the USB drive is logged with its path and result
+//  - every raw USB read is tracked while in flight
+//  - a watchdog thread reports every 2 s: opens/reads since the last report, the read in flight (and for how long),
+//    and the last path. After a freeze its lines show whether a USB read never returned or file activity just stopped.
+// Uses OSReport only (safe on game threads), at most kMaxLines lines per launch.
+#include <coreinit/debug.h>
+#include <coreinit/thread.h>
+#include <coreinit/time.h>
+#include <mocha/disc_interface.h>
+#include <sys/iosupport.h>
+
+#include <cstdlib>
+#include <malloc.h>
+#include <cstring>
+
+static constexpr int kMaxLines = 4000;
+static volatile int sLines     = 0;
+static bool traceOn() { return sLines < kMaxLines; }
+
+static volatile uint32_t sOpens = 0, sReads = 0, sReadKiB = 0;
+static volatile uint32_t sInFlightSector = 0, sInFlightCount = 0;
+static volatile OSTime sInFlightSince = 0; // 0: no read in flight
+static char sLastPath[256];
+
+static void notePath(const char *what, const char *path, int res) {
+    strncpy(sLastPath, path ? path : "?", sizeof sLastPath - 1);
+    sOpens++;
+    if (traceOn()) {
+        sLines++;
+        OSReport("[usbldr hang] %s %s -> %d\n", what, path ? path : "?", res);
+    }
+}
+
+// ---- raw USB reads
+
+static bool tracedRead(uint32_t sector, uint32_t numSectors, void *buffer) {
+    sInFlightSector = sector;
+    sInFlightCount  = numSectors;
+    sInFlightSince  = OSGetSystemTime();
+    bool ok         = Mocha_usb_disc_interface.readSectors(sector, numSectors, buffer);
+    sInFlightSince  = 0;
+    sReads++;
+    sReadKiB += numSectors / 2;
+    if (!ok && traceOn()) {
+        sLines++;
+        OSReport("[usbldr hang] usb read FAILED sector %u count %u\n", (unsigned) sector, (unsigned) numSectors);
+    }
+    return ok;
+}
+
+static DISC_INTERFACE sTracedUsb;
+const DISC_INTERFACE *usbldrTracedUsbInterface() {
+    sTracedUsb             = Mocha_usb_disc_interface;
+    sTracedUsb.readSectors = tracedRead;
+    return &sTracedUsb;
+}
+
+// ---- devoptab calls (wrapping the plugin's own fixed devoptab)
+
+static const devoptab_t *sInner;
+static devoptab_t sOuter;
+
+static int tOpen(struct _reent *r, void *fs, const char *path, int flags, int mode) {
+    int res = sInner->open_r(r, fs, path, flags, mode);
+    notePath("open", path, res == -1 ? -r->_errno : res);
+    return res;
+}
+static DIR_ITER *tDirOpen(struct _reent *r, DIR_ITER *ds, const char *path) {
+    DIR_ITER *res = sInner->diropen_r(r, ds, path);
+    notePath("diropen", path, res ? 0 : -r->_errno);
+    return res;
+}
+static int tStat(struct _reent *r, const char *path, struct stat *st) {
+    int res = sInner->stat_r(r, path, st);
+    notePath("stat", path, res == -1 ? -r->_errno : res);
+    return res;
+}
+
+const devoptab_t *usbldrTracedDevoptab(const devoptab_t *inner) {
+    sInner           = inner;
+    sOuter           = *inner;
+    sOuter.open_r    = tOpen;
+    sOuter.diropen_r = tDirOpen;
+    sOuter.stat_r    = tStat;
+    return &sOuter;
+}
+
+// ---- watchdog
+
+static OSThread *sThread;
+static void *sStack;
+static volatile bool sStop;
+
+static int watchdog(int, void *) {
+    uint32_t lastOpens = 0, lastReads = 0, lastKiB = 0;
+    while (!sStop) {
+        for (int i = 0; i < 20 && !sStop; i++) OSSleepTicks(OSMillisecondsToTicks(100));
+        if (sStop) break;
+        uint32_t o = sOpens, r = sReads, k = sReadKiB;
+        OSTime since = sInFlightSince;
+        sLines++; // always report, even past kMaxLines: these lines are what shows a hang
+        if (since) {
+            OSReport("[usbldr hang] 2s: %u opens, %u reads, %u KiB; read IN FLIGHT sector %u count %u for %u ms; last %s\n",
+                     (unsigned) (o - lastOpens), (unsigned) (r - lastReads), (unsigned) (k - lastKiB), (unsigned) sInFlightSector,
+                     (unsigned) sInFlightCount, (unsigned) OSTicksToMilliseconds(OSGetSystemTime() - since), sLastPath);
+        } else {
+            OSReport("[usbldr hang] 2s: %u opens, %u reads, %u KiB; no read in flight; last %s\n", (unsigned) (o - lastOpens),
+                     (unsigned) (r - lastReads), (unsigned) (k - lastKiB), sLastPath);
+        }
+        lastOpens = o;
+        lastReads = r;
+        lastKiB   = k;
+    }
+    return 0;
+}
+
+void usbldrStartHangTrace() {
+    sLines = 0;
+    sOpens   = 0;
+    sReads   = 0;
+    sReadKiB = 0;
+    sInFlightSince             = 0;
+    strcpy(sLastPath, "-");
+    sStop   = false;
+    sThread = (OSThread *) memalign(16, sizeof(OSThread));
+    sStack  = memalign(16, 16 * 1024);
+    if (!sThread || !sStack) return;
+    // Lowest-but-one priority on core 2, so it still runs when the game's threads are busy (and tells us if they spin).
+    if (OSCreateThread(sThread, watchdog, 0, nullptr, (uint8_t *) sStack + 16 * 1024, 16 * 1024, 30, OS_THREAD_ATTRIB_AFFINITY_CPU2)) {
+        OSSetThreadName(sThread, "usbldr watchdog");
+        OSResumeThread(sThread);
+    } else {
+        free(sThread);
+        free(sStack);
+        sThread = nullptr;
+        sStack  = nullptr;
+    }
+}
+
+void usbldrStopHangTrace() {
+    if (!sThread) return;
+    sStop = true;
+    int res;
+    OSJoinThread(sThread, &res);
+    free(sThread);
+    free(sStack);
+    sThread = nullptr;
+    sStack  = nullptr;
+}

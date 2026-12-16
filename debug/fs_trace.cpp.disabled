@@ -1,0 +1,136 @@
+// Diagnostic (phase 5, Donkey Kong error 150-3039): traces the game's file opens outside /vol/content, and its writes,
+// closes, renames and removes, to find the write that reached the real FS with a ContentRedirection handle.
+// Uses OSReport (coreinit's own formatter, which games call on their threads) - never the plugin's printf/WHBLog.
+// Only in the game process, only while a USB Loadiine game is set up, at most kMaxLines lines per launch.
+#include <coreinit/debug.h>
+#include <coreinit/time.h>
+#include <coreinit/filesystem.h>
+#include <wups.h>
+#include <cstring>
+
+extern bool gUsbldrSaveRedirectActive;
+static constexpr bool kTraceFs = true;
+static constexpr int kMaxLines = 3000;
+static int sLines              = 0;
+
+void usbldrResetFsTrace() { sLines = 0; }
+
+static bool traceOn() { return kTraceFs && gUsbldrSaveRedirectActive && sLines < kMaxLines; }
+
+DECL_FUNCTION(FSStatus, FSOpenFileExAsync, FSClient *client, FSCmdBlock *block, const char *path, const char *mode,
+              FSMode createMode, FSOpenFileFlags openFlag, uint32_t preallocSize, FSFileHandle *handle,
+              FSErrorFlag errorMask, FSAsyncData *asyncData) {
+    FSStatus res = real_FSOpenFileExAsync(client, block, path, mode, createMode, openFlag, preallocSize, handle, errorMask, asyncData);
+    if (traceOn()) {
+        sLines++;
+        OSReport("[usbldr trace] openEx %s mode %s flag %X prealloc %u -> %d handle@%p=%08X\n", path, mode ? mode : "?",
+                 (unsigned) openFlag, (unsigned) preallocSize, res, handle, handle ? (unsigned) *handle : 0);
+    }
+    return res;
+}
+
+DECL_FUNCTION(FSStatus, FSOpenFileAsync, FSClient *client, FSCmdBlock *block, const char *path, const char *mode,
+              FSFileHandle *handle, FSErrorFlag errorMask, FSAsyncData *asyncData) {
+    FSStatus res = real_FSOpenFileAsync(client, block, path, mode, handle, errorMask, asyncData);
+    if (false /* openEx logs it */) {
+        sLines++;
+        OSReport("[usbldr trace] open %s mode %s -> %d handle@%p=%08X\n", path, mode ? mode : "?", res, handle,
+                 handle ? (unsigned) *handle : 0);
+    }
+    return res;
+}
+
+DECL_FUNCTION(FSStatus, FSWriteFileAsync, FSClient *client, FSCmdBlock *block, uint8_t *buffer, uint32_t size,
+              uint32_t count, FSFileHandle handle, uint32_t flag, FSErrorFlag errorMask, FSAsyncData *asyncData) {
+    if (traceOn()) {
+        sLines++;
+        OSReport("[usbldr trace] write handle %08X size %u count %u flag %X buf %p\n", (unsigned) handle, (unsigned) size,
+                 (unsigned) count, (unsigned) flag, buffer);
+    }
+    return real_FSWriteFileAsync(client, block, buffer, size, count, handle, flag, errorMask, asyncData);
+}
+
+DECL_FUNCTION(FSStatus, FSRenameAsync, FSClient *client, FSCmdBlock *block, const char *oldPath, const char *newPath,
+              FSErrorFlag errorMask, FSAsyncData *asyncData) {
+    if (traceOn()) {
+        sLines++;
+        OSReport("[usbldr trace] rename %s -> %s\n", oldPath, newPath);
+    }
+    return real_FSRenameAsync(client, block, oldPath, newPath, errorMask, asyncData);
+}
+
+DECL_FUNCTION(FSStatus, FSRemoveAsync, FSClient *client, FSCmdBlock *block, const char *path, FSErrorFlag errorMask,
+              FSAsyncData *asyncData) {
+    if (traceOn()) {
+        sLines++;
+        OSReport("[usbldr trace] remove %s\n", path);
+    }
+    return real_FSRemoveAsync(client, block, path, errorMask, asyncData);
+}
+
+DECL_FUNCTION(FSStatus, FSChangeDirAsync, FSClient *client, FSCmdBlock *block, const char *path, FSErrorFlag errorMask,
+              FSAsyncData *asyncData) {
+    if (traceOn()) {
+        sLines++;
+        OSReport("[usbldr trace] chdir %s\n", path);
+    }
+    return real_FSChangeDirAsync(client, block, path, errorMask, asyncData);
+}
+
+WUPS_MUST_REPLACE_FOR_PROCESS(FSOpenFileExAsync, WUPS_LOADER_LIBRARY_COREINIT, FSOpenFileExAsync, WUPS_FP_TARGET_PROCESS_GAME);
+WUPS_MUST_REPLACE_FOR_PROCESS(FSOpenFileAsync, WUPS_LOADER_LIBRARY_COREINIT, FSOpenFileAsync, WUPS_FP_TARGET_PROCESS_GAME);
+WUPS_MUST_REPLACE_FOR_PROCESS(FSWriteFileAsync, WUPS_LOADER_LIBRARY_COREINIT, FSWriteFileAsync, WUPS_FP_TARGET_PROCESS_GAME);
+WUPS_MUST_REPLACE_FOR_PROCESS(FSRenameAsync, WUPS_LOADER_LIBRARY_COREINIT, FSRenameAsync, WUPS_FP_TARGET_PROCESS_GAME);
+WUPS_MUST_REPLACE_FOR_PROCESS(FSRemoveAsync, WUPS_LOADER_LIBRARY_COREINIT, FSRemoveAsync, WUPS_FP_TARGET_PROCESS_GAME);
+WUPS_MUST_REPLACE_FOR_PROCESS(FSChangeDirAsync, WUPS_LOADER_LIBRARY_COREINIT, FSChangeDirAsync, WUPS_FP_TARGET_PROCESS_GAME);
+
+// USB reads (phase 5, Donkey Kong froze on a level-loading screen with no error): logs every raw read of >= 1 MiB
+// before and after, and every failed read, so a read that never returns shows as "start" without "done".
+#include <mocha/disc_interface.h>
+static uint32_t sBigReads = 0;
+
+bool usbldrTracedRead(uint32_t sector, uint32_t numSectors, void *buffer) {
+    bool big = numSectors >= 2048;
+    uint32_t n = 0;
+    if (big && traceOn()) {
+        n = ++sBigReads;
+        sLines++;
+        OSReport("[usbldr trace] usb read #%u start sector %u count %u (%u KiB) buf %p\n", (unsigned) n, (unsigned) sector,
+                 (unsigned) numSectors, (unsigned) (numSectors / 2), buffer);
+    }
+    OSTime t0 = OSGetSystemTime();
+    bool ok   = Mocha_usb_disc_interface.readSectors(sector, numSectors, buffer);
+    OSTime dt = OSGetSystemTime() - t0;
+
+    // Throughput summary every 2 s: reads, sectors, time spent reading, slowest read, unaligned buffers.
+    static OSTime sWinStart = 0, sBusy = 0, sMax = 0;
+    static uint32_t sReads = 0, sSectors = 0, sUnaligned = 0, sSmall = 0;
+    if (!sWinStart) sWinStart = t0;
+    sReads++;
+    sSectors += numSectors;
+    sBusy += dt;
+    if (dt > sMax) sMax = dt;
+    if ((uint32_t) buffer & 0x3F) sUnaligned++;
+    if (numSectors <= 8) sSmall++;
+    OSTime now = OSGetSystemTime();
+    if (OSTicksToMilliseconds(now - sWinStart) >= 2000) {
+        uint32_t ms = (uint32_t) OSTicksToMilliseconds(now - sWinStart);
+        if (traceOn()) {
+            sLines++;
+            OSReport("[usbldr trace] usb %ums: %u reads (%u of <=8 sectors), %u KiB, busy %ums, slowest %ums, unaligned %u, %u KiB/s\n",
+                     (unsigned) ms, (unsigned) sReads, (unsigned) sSmall, (unsigned) (sSectors / 2),
+                     (unsigned) OSTicksToMilliseconds(sBusy), (unsigned) OSTicksToMilliseconds(sMax), (unsigned) sUnaligned,
+                     (unsigned) (ms ? (uint64_t) (sSectors / 2) * 1000 / ms : 0));
+        }
+        sWinStart = now;
+        sBusy = sMax = 0;
+        sReads = sSectors = sUnaligned = sSmall = 0;
+    }
+
+    if ((n || !ok) && traceOn()) {
+        sLines++;
+        OSReport("[usbldr trace] usb read #%u %s sector %u count %u buf %p\n", (unsigned) n, ok ? "done" : "FAILED",
+                 (unsigned) sector, (unsigned) numSectors, buffer);
+    }
+    return ok;
+}

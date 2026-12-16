@@ -1,0 +1,113 @@
+// Diagnostic: logs the nn_save calls (and FS free-space queries) the game makes while it runs as Daily Log.
+// The game shows error 199-9998 after looking for GameData.bin and before creating it, without any further file
+// call; these logs show which save-library call it made instead and what came back.
+#include <coreinit/filesystem.h>
+#include <coreinit/title.h>
+#include <nn/save.h>
+#include <whb/log.h>
+#include <wups.h>
+
+#define LOG(FMT, ...) WHBLogPrintf("[usbloadiine save] " FMT, ##__VA_ARGS__)
+
+static bool active() {
+    uint64_t tid = OSGetTitleID();
+    return tid == 0x000500101004C000ULL || tid == 0x000500101004C100ULL || tid == 0x000500101004C200ULL;
+}
+
+DECL_FUNCTION(SAVEStatus, SAVEInitSaveDir, uint8_t slot) {
+    SAVEStatus r = real_SAVEInitSaveDir(slot);
+    if (active()) LOG("SAVEInitSaveDir(slot %u) -> %d", slot, r);
+    return r;
+}
+DECL_FUNCTION(SAVEStatus, SAVEInitCommonSaveDir) {
+    SAVEStatus r = real_SAVEInitCommonSaveDir();
+    if (active()) LOG("SAVEInitCommonSaveDir -> %d", r);
+    return r;
+}
+DECL_FUNCTION(SAVEStatus, SAVEInitAccountSaveDir, uint8_t slot) {
+    SAVEStatus r = real_SAVEInitAccountSaveDir(slot);
+    if (active()) LOG("SAVEInitAccountSaveDir(slot %u) -> %d", slot, r);
+    return r;
+}
+DECL_FUNCTION(SAVEStatus, SAVEUpdateSaveDir) {
+    SAVEStatus r = real_SAVEUpdateSaveDir();
+    if (active()) LOG("SAVEUpdateSaveDir -> %d", r);
+    return r;
+}
+DECL_FUNCTION(SAVEStatus, SAVECheckSaveDirRequiredUpdate, int *a, uint64_t *b) {
+    SAVEStatus r = real_SAVECheckSaveDirRequiredUpdate(a, b);
+    if (active()) LOG("SAVECheckSaveDirRequiredUpdate -> %d (%d, %llu)", r, a ? *a : -1, b ? *b : 0ULL);
+    return r;
+}
+DECL_FUNCTION(FSStatus, SAVEGetFreeSpaceSize, FSClient *c, FSCmdBlock *b, uint8_t slot, uint64_t *out, FSErrorFlag m) {
+    FSStatus r = real_SAVEGetFreeSpaceSize(c, b, slot, out, m);
+    if (active()) LOG("SAVEGetFreeSpaceSize(slot %u) -> %d, free %llu", slot, r, out ? *out : 0ULL);
+    return r;
+}
+DECL_FUNCTION(FSStatus, SAVEGetFreeSpaceSizeAsync, FSClient *c, FSCmdBlock *b, uint8_t slot, int64_t *out, FSErrorFlag m, FSAsyncData *a) {
+    FSStatus r = real_SAVEGetFreeSpaceSizeAsync(c, b, slot, out, m, a);
+    if (active()) LOG("SAVEGetFreeSpaceSizeAsync(slot %u) submit -> %d", slot, r);
+    return r;
+}
+DECL_FUNCTION(FSStatus, SAVEFlushQuota, FSClient *c, FSCmdBlock *b, uint8_t slot, FSErrorFlag m) {
+    FSStatus r = real_SAVEFlushQuota(c, b, slot, m);
+    if (active()) LOG("SAVEFlushQuota(slot %u) -> %d", slot, r);
+    return r;
+}
+DECL_FUNCTION(FSStatus, SAVEFlushQuotaAsync, FSClient *c, FSCmdBlock *b, uint8_t slot, FSErrorFlag m, FSAsyncData *a) {
+    FSStatus r = real_SAVEFlushQuotaAsync(c, b, slot, m, a);
+    if (active()) LOG("SAVEFlushQuotaAsync(slot %u) submit -> %d", slot, r);
+    return r;
+}
+DECL_FUNCTION(FSStatus, SAVEMakeDir, FSClient *c, FSCmdBlock *b, uint8_t slot, const char *p, FSErrorFlag m) {
+    FSStatus r = real_SAVEMakeDir(c, b, slot, p, m);
+    if (active()) LOG("SAVEMakeDir(slot %u, %s) -> %d", slot, p, r);
+    return r;
+}
+DECL_FUNCTION(FSStatus, SAVEMakeDirAsync, FSClient *c, FSCmdBlock *b, uint8_t slot, const char *p, FSErrorFlag m, FSAsyncData *a) {
+    FSStatus r = real_SAVEMakeDirAsync(c, b, slot, p, m, a);
+    if (active()) LOG("SAVEMakeDirAsync(slot %u, %s) submit -> %d", slot, p, r);
+    return r;
+}
+DECL_FUNCTION(FSStatus, SAVEOpenFile, FSClient *c, FSCmdBlock *b, uint8_t slot, const char *p, const char *mode, FSFileHandle *h, FSErrorFlag m) {
+    FSStatus r = real_SAVEOpenFile(c, b, slot, p, mode, h, m);
+    if (active()) LOG("SAVEOpenFile(slot %u, %s, %s) -> %d", slot, p, mode, r);
+    return r;
+}
+DECL_FUNCTION(FSStatus, SAVEOpenFileAsync, FSClient *c, FSCmdBlock *b, uint8_t slot, const char *p, const char *mode, FSFileHandle *h, FSErrorFlag m, FSAsyncData *a) {
+    FSStatus r = real_SAVEOpenFileAsync(c, b, slot, p, mode, h, m, a);
+    if (active()) LOG("SAVEOpenFileAsync(slot %u, %s, %s) submit -> %d", slot, p, mode, r);
+    return r;
+}
+DECL_FUNCTION(FSStatus, SAVEGetStat, FSClient *c, FSCmdBlock *b, uint8_t slot, FSStat *s, FSErrorFlag m) {
+    FSStatus r = real_SAVEGetStat(c, b, slot, s, m);
+    if (active()) LOG("SAVEGetStat(slot %u) -> %d", slot, r);
+    return r;
+}
+DECL_FUNCTION(FSStatus, SAVEGetStatAsync, FSClient *c, FSCmdBlock *b, uint8_t slot, FSStat *s, FSErrorFlag m, FSAsyncData *a) {
+    FSStatus r = real_SAVEGetStatAsync(c, b, slot, s, m, a);
+    if (active()) LOG("SAVEGetStatAsync(slot %u) submit -> %d", slot, r);
+    return r;
+}
+DECL_FUNCTION(FSStatus, FSGetFreeSpaceSizeAsync, FSClient *c, FSCmdBlock *b, const char *p, uint64_t *out, FSErrorFlag m, FSAsyncData *a) {
+    FSStatus r = real_FSGetFreeSpaceSizeAsync(c, b, p, out, m, a);
+    if (active()) LOG("FSGetFreeSpaceSizeAsync(%s) submit -> %d", p ? p : "(null)", r);
+    return r;
+}
+
+WUPS_MUST_REPLACE(SAVEInitSaveDir, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEInitSaveDir);
+WUPS_MUST_REPLACE(SAVEInitCommonSaveDir, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEInitCommonSaveDir);
+WUPS_MUST_REPLACE(SAVEInitAccountSaveDir, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEInitAccountSaveDir);
+WUPS_MUST_REPLACE(SAVEUpdateSaveDir, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEUpdateSaveDir);
+WUPS_MUST_REPLACE(SAVECheckSaveDirRequiredUpdate, WUPS_LOADER_LIBRARY_NN_SAVE, SAVECheckSaveDirRequiredUpdate);
+WUPS_MUST_REPLACE(SAVEGetFreeSpaceSize, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEGetFreeSpaceSize);
+WUPS_MUST_REPLACE(SAVEGetFreeSpaceSizeAsync, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEGetFreeSpaceSizeAsync);
+WUPS_MUST_REPLACE(SAVEFlushQuota, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEFlushQuota);
+WUPS_MUST_REPLACE(SAVEFlushQuotaAsync, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEFlushQuotaAsync);
+WUPS_MUST_REPLACE(SAVEMakeDir, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEMakeDir);
+WUPS_MUST_REPLACE(SAVEMakeDirAsync, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEMakeDirAsync);
+WUPS_MUST_REPLACE(SAVEOpenFile, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEOpenFile);
+WUPS_MUST_REPLACE(SAVEOpenFileAsync, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEOpenFileAsync);
+WUPS_MUST_REPLACE(SAVEGetStat, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEGetStat);
+WUPS_MUST_REPLACE(SAVEGetStatAsync, WUPS_LOADER_LIBRARY_NN_SAVE, SAVEGetStatAsync);
+WUPS_MUST_REPLACE(FSGetFreeSpaceSizeAsync, WUPS_LOADER_LIBRARY_COREINIT, FSGetFreeSpaceSizeAsync);

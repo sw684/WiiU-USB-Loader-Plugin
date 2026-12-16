@@ -1,0 +1,7 @@
+build/
+*.elf
+*.wps
+*.zip
+sd/
+libfat/wiiu/wiiu_release/
+libfat/wiiu/lib/
