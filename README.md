@@ -34,6 +34,8 @@ alone. Then, for the game named there:
   - `/vol/aoc<dlc title id>` → `usb:/wiiu/games/<game>/dlc/content`;
   - `/vol/save` → `sd:/wiiu/usbloader/saves/<title id>`;
 - hooks the `AOC_*` functions of nn_aoc so the game sees the DLC as installed and owned (`src/aoc_hooks.cpp`);
+- reads the USB drive in its own sector size, 512 or 4096 bytes (`src/usb_disc.c`, `src/usb_partition.c`), so
+  drives with 4K sectors work, including FAT32 drives over 2 TB;
 - fixes save calls that redirected saves get wrong: free space, write-with-position (`src/freespace_hook.cpp`);
 - once the game has exited (its `__PPCExit`, before Aroma stops ContentRedirectionModule), completes late file calls
   on redirected files as "cancelled" instead of letting them reach the real FS, where the unknown handle is always
