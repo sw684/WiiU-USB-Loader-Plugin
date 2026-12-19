@@ -5,8 +5,7 @@
 > implied (see the [LICENSE](LICENSE)). It patches the console's system software while it runs. Use it at your own
 > risk, and keep backups of your saves.
 >
-> **AI disclosure:** the code in this repository was written by an AI (Anthropic's Claude), under the direction of
-> and tested by [@sw684](https://github.com/sw684). The exception is `libfat/`, an existing library by its authors with
+> **AI disclosure:** the code in this repository was written by an AI. The exception is `libfat/`, an existing library by its authors with
 > AI-written patches (see [libfat/README.md](libfat/README.md)).
 
 The Aroma plugin of [WiiU USB Loader](https://github.com/sw684/WiiU-USB-Loader), which runs Wii U games (with their
