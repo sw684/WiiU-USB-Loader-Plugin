@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Proof of concept.** This is an experimental project, provided **as-is, without warranty of any kind**, express or
 > implied (see the [LICENSE](LICENSE)). It patches the console's system software while it runs. Use it at your own
-> risk, and keep backups of your saves.
+> risk, and keep backups.
 >
 > **AI disclosure:** the code in this repository was written by an AI. The exception is `libfat/`, an existing library by its authors with
 > AI-written patches (see [libfat/README.md](libfat/README.md)).
