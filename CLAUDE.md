@@ -1,0 +1,63 @@
+# CLAUDE.md: WiiU USB Loader (plugin)
+
+Notes for Claude Code (and humans) working on this repo. The README covers users and building; this file covers how the plugin works and what has already been learned the hard way.
+
+## The project is three repos
+
+| Part | Repo | Output | Installed at |
+|---|---|---|---|
+| App | sw684/WiiU-USB-Loader | `WiiUUSBLoader.wuhb` | `sd:/wiiu/apps/` |
+| Plugin (this repo) | sw684/WiiU-USB-Loader-Plugin | `WiiUUSBLoader.wps` | `sd:/wiiu/environments/aroma/plugins/` |
+| Mocha fork | sw684/MochaPayload | `00_mocha.rpx` | `sd:/wiiu/environments/aroma/modules/setup/` |
+
+The app copies the game's code to `sd:/wiiu/usbloader/cache/`, sends it to the Mocha fork, writes `sd:/wiiu/usbloader/pending.txt` (line 1: game folder name, line 2: title id) and launches Daily Log. The Mocha fork makes Daily Log run the game's code. This plugin does the rest at app start. See the app repo's CLAUDE.md for the full launch sequence.
+
+Keep the version the same in all three: `WUPS_PLUGIN_VERSION` in `src/main.cpp`, `APP_VERSION` in the app, and the release tags.
+
+## What the plugin does
+
+- `src/main.cpp`: at app start, reads and deletes `pending.txt` (so an ordinary Daily Log start is never touched), mounts the USB drive with libfat as device `usbldr`, and adds ContentRedirection layers:
+  - `/vol/content` -> `usb:/wiiu/games/<game>/content`, with `update/content` on top if present
+  - DLC (`/vol/aoc<title id>`) -> `dlc/content`
+  - `/vol/save` -> `sd:/wiiu/usbloader/saves/<id>`
+  It also wraps libfat's devoptab with fixes ContentRedirection needs (open returns 0, errno at end of directory, no `.`/`..` entries).
+- `src/aoc_hooks.cpp`: the DLC isn't installed, so `nn_aoc` is hooked to list, open and report it as purchased.
+- `src/freespace_hook.cpp`: free-space checks on `/vol/save` would hit Daily Log's real save area (Captain Toad: error 199-9998); they are answered for the SD card instead.
+- `src/exit_guard.cpp`: when a game exits, threads still running (MK8's movie player) can call FS on ContentRedirection handles after the module has stopped. The real FS treats those handles as invalid, which is always fatal (error 150-3039 style crash). The plugin hooks `__PPCExit` (it runs before Aroma's) and completes those calls as `FS_STATUS_CANCELLED`.
+- `src/usb_disc.*`, `usb_partition.*` and `libfat/`: identical copies of the app's. Change both repos.
+- `debug/*.disabled`: tracing hooks used during development; rename to `.cpp` under `src/` to use them.
+
+## Rules for code in this plugin
+
+- **No logging, printf or other newlib calls on game threads** (devoptab wrappers, FS hooks, exit guard). They crashed games (newlib reent). `OSReport` is safe; `LOG()` only runs at app start and end.
+- Don't patch `nn_save` functions: that crashed the Wii U Menu. Patch coreinit's FS functions, only in the game process, only while a game is set up.
+- Everything must be undone when the game ends (layers removed, devoptab removed, USB shut down), or the next app or the Wii U Menu can crash.
+
+## Build
+
+```
+make            # devkitPro with wiiu-dev, WiiUModuleSystem, WiiUPluginSystem, libmocha and libcontentredirection installed
+```
+On Windows run it from devkitPro's MSYS2 shell. `make` also builds `libfat/`. Docker: see README.
+The four libraries are built from source (`make && make install` in each): github.com/wiiu-env/WiiUModuleSystem, WiiUPluginSystem, libmocha and libcontentredirection.
+
+## PC tools
+
+The app repo (sw684/WiiU-USB-Loader) has them in `tools/`, and its CLAUDE.md explains them:
+- devkitPro's `wiiload` (comes with `wiiu-dev`) to send builds.
+- `tools/udplog.py` and `tools/tcplog.py` (Python 3, standard library only) to receive the UDP and TCP logs.
+- An FTP client for ftpiiu on the console.
+
+## Testing on a console
+
+Real hardware running Aroma only.
+
+- **Install:** copy `WiiUUSBLoader.wps` over FTP (ftpiiu, port 21, SD card at `/fs/vol/external01/`) from the Wii U Menu (FTP is busy while a game runs), then power the console fully off and on. Sending the `.wps` with wiiload also loads it, until the next power cycle.
+- **Logs:** `LOG()` goes to UDP 4405 (`udplog.py`) and to the console's OSReport log on TCP 7965 (`tcplog.py`), as `[usbloadiine plugin]` lines. Crash reports show up only in the TCP log.
+- **Good regression games:** MK8 (update + DLC, quit during the intro movie to test the exit guard), Captain Toad (save free-space check), DK Tropical Freeze (memory), a DLC game such as Taiko no Tatsujin.
+- After a game, check the Wii U Menu and a second game still work: most past bugs showed up on exit or on the next launch.
+
+## Rules
+
+- Warning text: proof of concept, no warranty, no support, can crash games or the console or cause data loss. Keep it in the README; release notes don't repeat it.
+- No ROMs, title keys or links to them, in code, docs or issues.
