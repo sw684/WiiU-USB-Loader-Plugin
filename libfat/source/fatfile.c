@@ -347,6 +347,7 @@ int _FAT_syncToDisc (FILE_STRUCT* file) {
 	}
 
 	if (file->write && file->modified) {
+		_FAT_dirindex_clear (file->partition); // the entry's size and cluster change
 		// Load the old entry
 		_FAT_cache_readPartialSector (file->partition->cache, dirEntryData,
 			_FAT_fat_clusterToSector(file->partition, file->dirEntryEnd.cluster) + file->dirEntryEnd.sector,

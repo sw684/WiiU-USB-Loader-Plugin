@@ -299,6 +299,8 @@ PARTITION* _FAT_partition_constructor_buf (const DISC_INTERFACE* disc, uint32_t 
 
 	// There are currently no open files on this partition
 	partition->openFileCount = 0;
+	partition->dirIndex = NULL;
+	partition->dirIndexBytes = 0;
 	partition->firstOpenFile = NULL;
 
 	_FAT_partition_readFSinfo(partition);
@@ -334,6 +336,7 @@ void _FAT_partition_destructor (PARTITION* partition) {
 
 	// Free memory used by the cache, writing it to disc at the same time
 	_FAT_cache_destructor (partition->cache);
+	_FAT_dirindex_clear (partition);
 
 	// Unlock the partition and destroy the lock
 	_FAT_unlock(&partition->lock);

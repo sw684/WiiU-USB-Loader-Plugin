@@ -116,9 +116,9 @@ uint32_t findPartitionStart(const DISC_INTERFACE *usb) {
     return firstStart;
 }
 
-// Finds the partition and sector size, then mounts it with libfat. Cache: 8 pages of 32 KB whatever the sector size
-// (64 sectors of 512 bytes as before, 8 of 4096).
-bool usbMountFat(const char *name, const DISC_INTERFACE *usb) {
+// Finds the partition and sector size, then mounts it with libfat. Cache: cachePages pages of 32 KB whatever the sector
+// size (64 sectors of 512 bytes, 8 of 4096).
+bool usbMountFat(const char *name, const DISC_INTERFACE *usb, uint32_t cachePages) {
     uint32_t start = findPartitionStart(usb); // sets the sector size first
-    return fatMount(name, usb, start, 8, 32768 / usbDiscSectorSize());
+    return fatMount(name, usb, start, cachePages, 32768 / usbDiscSectorSize());
 }

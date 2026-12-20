@@ -54,7 +54,7 @@ Real hardware running Aroma only.
 
 - **Install:** copy `WiiUUSBLoader.wps` over FTP (ftpiiu, port 21, SD card at `/fs/vol/external01/`) from the Wii U Menu (FTP is busy while a game runs), then power the console fully off and on. Sending the `.wps` with wiiload also loads it, until the next power cycle.
 - **Logs:** `LOG()` goes to UDP 4405 (`udplog.py`) and to the console's OSReport log on TCP 7965 (`tcplog.py`), as `[usbloadiine plugin]` lines. Crash reports show up only in the TCP log.
-- **Good regression games:** MK8 (update + DLC, quit during the intro movie to test the exit guard), Captain Toad (save free-space check), DK Tropical Freeze (memory), a DLC game such as Taiko no Tatsujin.
+- **Good regression games:** MK8 (update + DLC, quit during the intro movie to test the exit guard), Captain Toad (save free-space check), DK Tropical Freeze (memory), a DLC game such as Taiko no Tatsujin, and Breath of the Wild (thousands of files per folder: loading speed).
 - After a game, check the Wii U Menu and a second game still work: most past bugs showed up on exit or on the next launch.
 
 ## Rules

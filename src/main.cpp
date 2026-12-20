@@ -28,7 +28,7 @@
 
 WUPS_PLUGIN_NAME("WiiU USB Loader");
 WUPS_PLUGIN_DESCRIPTION("Runs games, updates and DLC from a FAT32 USB drive (usb:/wiiu/games) with the WiiU USB Loader app");
-WUPS_PLUGIN_VERSION("v0.7.0"); // keep in step with the app and the release tag
+WUPS_PLUGIN_VERSION("v0.7.1"); // keep in step with the app and the release tag
 WUPS_PLUGIN_AUTHOR("sw684");
 WUPS_PLUGIN_LICENSE("GPL");
 
@@ -165,7 +165,7 @@ static void setUp() {
 
     const DISC_INTERFACE *usb = &UsbLdr_usb_disc_interface;
     if (!usb->startup() || !usb->isInserted()) { LOG("No USB drive"); cleanup(); return; }
-    if (!usbMountFat(USB_DEV, usb)) {
+    if (!usbMountFat(USB_DEV, usb, 32)) { // 1 MB cache for the FAT and small reads (directory lookups use libfat's name index)
         LOG("libfat mount failed");
         usb->shutdown();
         cleanup();

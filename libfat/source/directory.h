@@ -135,6 +135,9 @@ Returns true on success, false on failure
 */
 bool _FAT_directory_entryFromPath (PARTITION* partition, DIR_ENTRY* entry, const char* path, const char* pathEnd);
 
+// USB Loadiine: drops the name index (directory.c) after anything that changes a directory entry
+void _FAT_dirindex_clear (PARTITION* partition);
+
 /* 
 Changes the current directory to the one specified by path
 Returns true on success, false on failure

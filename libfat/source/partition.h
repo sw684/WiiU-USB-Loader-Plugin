@@ -71,6 +71,8 @@ typedef struct {
 	mutex_t               lock;					// A lock for partition operations
 	bool                  readOnly;				// If this is set, then do not try writing to the disc
 	char                  label[12];			// Volume label
+	void*                 dirIndex;			// USB Loadiine: name index of directories already searched (directory.c)
+	uint32_t              dirIndexBytes;
 } PARTITION;
 
 /*

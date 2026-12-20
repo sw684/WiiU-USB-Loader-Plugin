@@ -9,7 +9,7 @@ extern "C" {
 // (usb_disc.h) to the drive's sector size. Logs what it finds.
 uint32_t findPartitionStart(const DISC_INTERFACE *usb);
 // findPartitionStart, then fatMount in the right sector size.
-bool usbMountFat(const char *name, const DISC_INTERFACE *usb);
+bool usbMountFat(const char *name, const DISC_INTERFACE *usb, uint32_t cachePages);
 #ifdef __cplusplus
 }
 #endif

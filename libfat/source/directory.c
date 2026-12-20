@@ -40,6 +40,7 @@
 #include "file_allocation_table.h"
 #include "bit_ops.h"
 #include "filetime.h"
+#include "mem_allocate.h"
 
 // Directory entry codes
 #define DIR_ENTRY_LAST 0x00
@@ -527,6 +528,163 @@ bool _FAT_directory_entryFromPosition (PARTITION* partition, DIR_ENTRY* entry) {
 
 
 
+// ---------------------------------------------------------------------------------------------------------------
+// USB Loadiine: directory name index.
+// FAT directories have no index: finding a name means reading the directory from its start. Game content has
+// directories with thousands of files (Breath of the Wild: Actor/Pack, Model, Terrain/A/MainField), much bigger than
+// the cache, so every lookup re-read the whole directory from the drive (50-250 ms each, several per file).
+// The first lookup in a directory now reads it once and keeps a hash table of its names; later lookups in it,
+// including names that aren't there, need no disc access. Anything that changes a directory entry drops all indexes
+// (_FAT_dirindex_clear), so they never go stale.
+#define DIRINDEX_MAX_BYTES (12u * 1024u * 1024u) // total for all directories; past it, lookups scan as before
+
+typedef struct {
+	uint32_t           hash;
+	uint32_t           nameOffset;
+	uint8_t            entryData[DIR_ENTRY_DATA_SIZE];
+	DIR_ENTRY_POSITION dataStart;
+	DIR_ENTRY_POSITION dataEnd;
+} DIRINDEX_ENTRY;
+
+typedef struct DIRINDEX {
+	struct DIRINDEX* next;
+	uint32_t         cluster;
+	uint32_t         count;
+	uint32_t         mask;    // buckets - 1 (power of two)
+	uint32_t*        buckets; // entry number + 1, 0 = empty
+	DIRINDEX_ENTRY*  entries;
+	char*            names;
+	uint32_t         bytes;
+} DIRINDEX;
+
+// Hash of the name with ASCII letters folded to lower case. Names with other bytes are matched case-sensitively
+// by the hash, so a lookup that uses them falls back to a scan when not found (see _FAT_dirindex_lookup).
+static uint32_t _FAT_dirindex_hash (const char* name, size_t len) {
+	uint32_t h = 2166136261u;
+	size_t i;
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)name[i];
+		if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+		h = (h ^ c) * 16777619u;
+	}
+	return h;
+}
+
+void _FAT_dirindex_clear (PARTITION* partition) {
+	DIRINDEX* index = (DIRINDEX*)partition->dirIndex;
+	while (index) {
+		DIRINDEX* next = index->next;
+		_FAT_mem_free (index->buckets);
+		_FAT_mem_free (index->entries);
+		_FAT_mem_free (index->names);
+		_FAT_mem_free (index);
+		index = next;
+	}
+	partition->dirIndex = NULL;
+	partition->dirIndexBytes = 0;
+}
+
+static void _FAT_dirindex_free (DIRINDEX* index) {
+	_FAT_mem_free (index->buckets);
+	_FAT_mem_free (index->entries);
+	_FAT_mem_free (index->names);
+	_FAT_mem_free (index);
+}
+
+// Reads the whole directory once and indexes it. NULL when out of memory or over the budget.
+static DIRINDEX* _FAT_dirindex_build (PARTITION* partition, uint32_t dirCluster) {
+	DIR_ENTRY entry;
+	uint32_t capEntries = 64, capNames = 2048, namesUsed = 0, i;
+	DIRINDEX* index;
+	bool more;
+
+	if (partition->dirIndexBytes >= DIRINDEX_MAX_BYTES) return NULL;
+	index = (DIRINDEX*)_FAT_mem_allocate (sizeof(DIRINDEX));
+	if (!index) return NULL;
+	memset (index, 0, sizeof(DIRINDEX));
+	index->cluster = dirCluster;
+	index->entries = (DIRINDEX_ENTRY*)_FAT_mem_allocate (capEntries * sizeof(DIRINDEX_ENTRY));
+	index->names = (char*)_FAT_mem_allocate (capNames);
+	if (!index->entries || !index->names) { _FAT_dirindex_free (index); return NULL; }
+
+	for (more = _FAT_directory_getFirstEntry (partition, &entry, dirCluster); more;
+	     more = _FAT_directory_getNextEntry (partition, &entry)) {
+		size_t len = strnlen (entry.filename, NAME_MAX - 1);
+		DIRINDEX_ENTRY* e;
+		if (index->count == capEntries) {
+			DIRINDEX_ENTRY* grown = (DIRINDEX_ENTRY*)realloc (index->entries, capEntries * 2 * sizeof(DIRINDEX_ENTRY));
+			if (!grown) { _FAT_dirindex_free (index); return NULL; }
+			index->entries = grown;
+			capEntries *= 2;
+		}
+		if (namesUsed + len + 1 > capNames) {
+			char* grown;
+			while (namesUsed + len + 1 > capNames) capNames *= 2;
+			grown = (char*)realloc (index->names, capNames);
+			if (!grown) { _FAT_dirindex_free (index); return NULL; }
+			index->names = grown;
+		}
+		e = &index->entries[index->count++];
+		e->hash = _FAT_dirindex_hash (entry.filename, len);
+		e->nameOffset = namesUsed;
+		memcpy (e->entryData, entry.entryData, DIR_ENTRY_DATA_SIZE);
+		e->dataStart = entry.dataStart;
+		e->dataEnd = entry.dataEnd;
+		memcpy (index->names + namesUsed, entry.filename, len);
+		index->names[namesUsed + len] = '\0';
+		namesUsed += len + 1;
+	}
+
+	for (index->mask = 15; index->mask + 1 < index->count * 2; index->mask = index->mask * 2 + 1) {}
+	index->buckets = (uint32_t*)_FAT_mem_allocate ((index->mask + 1) * sizeof(uint32_t));
+	if (!index->buckets) { _FAT_dirindex_free (index); return NULL; }
+	memset (index->buckets, 0, (index->mask + 1) * sizeof(uint32_t));
+	for (i = 0; i < index->count; i++) {
+		uint32_t b = index->entries[i].hash & index->mask;
+		while (index->buckets[b]) b = (b + 1) & index->mask;
+		index->buckets[b] = i + 1;
+	}
+
+	index->bytes = sizeof(DIRINDEX) + capEntries * sizeof(DIRINDEX_ENTRY) + capNames + (index->mask + 1) * sizeof(uint32_t);
+	partition->dirIndexBytes += index->bytes;
+	index->next = (DIRINDEX*)partition->dirIndex;
+	partition->dirIndex = index;
+	return index;
+}
+
+// 1: found, entry filled in. 0: definitely not in the directory. -1: no index, search the directory instead.
+static int _FAT_dirindex_lookup (PARTITION* partition, uint32_t dirCluster, const char* name, size_t len, DIR_ENTRY* entry) {
+	DIRINDEX* index;
+	uint32_t hash, b;
+	size_t i;
+
+	for (index = (DIRINDEX*)partition->dirIndex; index; index = index->next) {
+		if (index->cluster == dirCluster) break;
+	}
+	if (!index) index = _FAT_dirindex_build (partition, dirCluster);
+	if (!index) return -1;
+
+	hash = _FAT_dirindex_hash (name, len);
+	for (b = hash & index->mask; index->buckets[b]; b = (b + 1) & index->mask) {
+		const DIRINDEX_ENTRY* e = &index->entries[index->buckets[b] - 1];
+		const char* entryName = index->names + e->nameOffset;
+		if (e->hash == hash && strlen (entryName) == len && _FAT_directory_mbsncasecmp (name, entryName, len) == 0) {
+			memcpy (entry->entryData, e->entryData, DIR_ENTRY_DATA_SIZE);
+			entry->dataStart = e->dataStart;
+			entry->dataEnd = e->dataEnd;
+			memcpy (entry->filename, entryName, len + 1);
+			return 1;
+		}
+	}
+	// Not found. A short alias ("NAME~1.EXT") or a name with non-ASCII letters (case folded differently from the
+	// hash) could still match the slow way.
+	for (i = 0; i < len; i++) {
+		if (name[i] == '~' || (unsigned char)name[i] >= 0x80) return -1;
+	}
+	return 0;
+}
+// ---------------------------------------------------------------------------------------------------------------
+
 bool _FAT_directory_entryFromPath (PARTITION* partition, DIR_ENTRY* entry, const char* path, const char* pathEnd) {
 	size_t dirnameLength;
 	const char* pathPosition;
@@ -585,10 +743,19 @@ bool _FAT_directory_entryFromPath (PARTITION* partition, DIR_ENTRY* entry, const
 			foundFile = true;
 			_FAT_directory_getRootEntry(partition, entry);
 		} else {
-			// Look for the directory within the path
-			foundFile = _FAT_directory_getFirstEntry (partition, entry, dirCluster);
+			// Look for the directory within the path (USB Loadiine: in the directory's name index when it has one)
+			int indexed = _FAT_dirindex_lookup (partition, dirCluster, pathPosition, dirnameLength, entry);
+			if (indexed >= 0) {
+				foundFile = (indexed == 1);
+				if (foundFile && !(entry->entryData[DIR_ENTRY_attributes] & ATTRIB_DIR) && (nextPathPosition != NULL)) {
+					// a file where the path needs a directory
+					foundFile = false;
+				}
+			} else {
+				foundFile = _FAT_directory_getFirstEntry (partition, entry, dirCluster);
+			}
 
-			while (foundFile && !found && !notFound) {			// It hasn't already found the file
+			while (indexed < 0 && foundFile && !found && !notFound) {			// It hasn't already found the file
 				// Check if the filename matches
 				if ((dirnameLength == strnlen(entry->filename, NAME_MAX))
 					&& (_FAT_directory_mbsncasecmp(pathPosition, entry->filename, dirnameLength) == 0)) {
@@ -653,6 +820,7 @@ bool _FAT_directory_entryFromPath (PARTITION* partition, DIR_ENTRY* entry, const
 }
 
 bool _FAT_directory_removeEntry (PARTITION* partition, DIR_ENTRY* entry) {
+	_FAT_dirindex_clear (partition); // USB Loadiine: the name index would go stale
 	DIR_ENTRY_POSITION entryStart = entry->dataStart;
 	DIR_ENTRY_POSITION entryEnd = entry->dataEnd;
 	bool entryStillValid;
@@ -900,6 +1068,7 @@ static int _FAT_directory_createAlias (char* alias, const char* lfn) {
 }
 
 bool _FAT_directory_addEntry (PARTITION* partition, DIR_ENTRY* entry, uint32_t dirCluster) {
+	_FAT_dirindex_clear (partition); // USB Loadiine: the name index would go stale
 	size_t entrySize;
 	uint8_t lfnEntry[DIR_ENTRY_DATA_SIZE];
 	int i,j; // Must be signed for use when decrementing in for loop
