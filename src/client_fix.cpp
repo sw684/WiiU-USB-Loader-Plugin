@@ -1,83 +1,55 @@
-// Some games use FS clients that were never set up. Shantae: Half-Genie Hero passes its file thread's client and
-// the client it gives ErrEula to FS calls without ever calling FSAddClient on them (both are still all zero when the
-// game starts, and the game never adds them). Its /vol/content files still work, because ContentRedirection serves
-// them without the real client, but the first file the real FS has to open (ErrEula's erreula.pack) jumps through
-// the client's empty command queue handler: "Invalid instruction fetch from 0x00000000" in ContentRedirection's IO
-// thread. Why the game skips FSAddClient when run this way is not known.
+// WayForward's engine (Shantae: Half-Genie Hero, Shantae: Risky's Revenge) sets up its file system only if no FS
+// client exists yet: wfFileReader::Init() starts with "if (FSGetClientNum() > 0) return;" and only then calls FSInit,
+// adds its six FS clients, initialises its three command blocks and sets their state-change callbacks. In an Aroma
+// game process, plugins and modules have already added FS clients of their own, so the game skips all of that and
+// later uses clients and command blocks that are still zero:
+//  - Half-Genie Hero: the first file the real FS has to open (ErrEula's erreula.pack) jumps through the client's empty
+//    command-queue handler (crash at address 0 in ContentRedirection's IO thread); at exit, deleting a client that was
+//    never added marks it fatal and the exit hangs.
+//  - Risky's Revenge: "FS: invalid command block was used" and error 150-3030 when it reaches its save.
 //
-// A client whose command queue has no handler can never work, so the first FS call on one adds it first. The game also
-// deletes these clients when it exits, including ones it never used; the real FSDelClient then reports "double
-// deletion of the client", marks the client fatal and the exit hangs before the Wii U Menu comes back. So deleting a
-// client that was never set up just succeeds. Only in the game process, only while a USB game is set up, and only for
-// clients with no handler: other calls are unchanged.
+// So while a USB game is set up, FSGetClientNum counts only the clients in the game's own memory, as it would on a
+// console without Aroma. Clients added by plugins and modules live in Aroma's memory above 0x80000000.
 #include <coreinit/filesystem.h>
-#include <coreinit/mutex.h>
 #include <wups.h>
 
 extern bool gUsbldrSaveRedirectActive; // freespace_hook.cpp: true while a USB game is set up
 
-static OSMutex sClientMutex;
+static int32_t sGameClients = 0; // FS clients in game memory added since this app started
 
-void usbldrClientFixInit() { OSInitMutex(&sClientMutex); }
-
-// FSClientBody: the FSClient rounded up to 0x40; the command queue is at 0x1480 and its handler at 0x34 inside it.
-static inline volatile uint32_t *queueHandler(FSClient *client) {
-    return (volatile uint32_t *) (((((uint32_t) client) + 0x3F) & ~0x3Fu) + 0x1480 + 0x34);
+static bool inGameMemory(FSClient *client) {
+    uint32_t a = (uint32_t) client;
+    return a >= 0x10000000 && a < 0x80000000;
 }
 
-// No logging here: this runs on game threads (see the rules in CLAUDE.md).
-static void ensureClient(FSClient *client) {
-    if (!gUsbldrSaveRedirectActive || !client || *queueHandler(client) != 0) {
-        return;
+// Called at app start (main.cpp), before the game's code runs.
+void usbldrClientFixInit() { __atomic_store_n(&sGameClients, 0, __ATOMIC_SEQ_CST); }
+
+// No logging in these hooks: they run on game threads (see the rules in CLAUDE.md).
+// FSAddClient goes through FSAddClientEx, so only that one is counted.
+DECL_FUNCTION(FSStatus, FSAddClientEx, FSClient *client, uint32_t attachFlags, FSErrorFlag errorMask) {
+    FSStatus res = real_FSAddClientEx(client, attachFlags, errorMask);
+    if (res == FS_STATUS_OK && inGameMemory(client)) {
+        __atomic_fetch_add(&sGameClients, 1, __ATOMIC_SEQ_CST);
     }
-    OSLockMutex(&sClientMutex);
-    if (*queueHandler(client) == 0) {
-        FSAddClient(client, FS_ERROR_FLAG_NONE);
-    }
-    OSUnlockMutex(&sClientMutex);
-}
-
-DECL_FUNCTION(FSStatus, FSOpenFileExAsync, FSClient *client, FSCmdBlock *block, const char *path, const char *mode,
-              FSMode createMode, FSOpenFileFlags openFlag, uint32_t preallocSize, FSFileHandle *handle,
-              FSErrorFlag errorMask, FSAsyncData *asyncData) {
-    ensureClient(client);
-    return real_FSOpenFileExAsync(client, block, path, mode, createMode, openFlag, preallocSize, handle, errorMask, asyncData);
-}
-
-DECL_FUNCTION(FSStatus, FSOpenDirAsync, FSClient *client, FSCmdBlock *block, const char *path, FSDirectoryHandle *handle,
-              FSErrorFlag errorMask, FSAsyncData *asyncData) {
-    ensureClient(client);
-    return real_FSOpenDirAsync(client, block, path, handle, errorMask, asyncData);
-}
-
-DECL_FUNCTION(FSStatus, FSGetStatAsync, FSClient *client, FSCmdBlock *block, const char *path, FSStat *stat,
-              FSErrorFlag errorMask, FSAsyncData *asyncData) {
-    ensureClient(client);
-    return real_FSGetStatAsync(client, block, path, stat, errorMask, asyncData);
-}
-
-DECL_FUNCTION(FSStatus, FSChangeDirAsync, FSClient *client, FSCmdBlock *block, const char *path, FSErrorFlag errorMask,
-              FSAsyncData *asyncData) {
-    ensureClient(client);
-    return real_FSChangeDirAsync(client, block, path, errorMask, asyncData);
-}
-
-DECL_FUNCTION(FSStatus, FSMakeDirAsync, FSClient *client, FSCmdBlock *block, const char *path, FSErrorFlag errorMask,
-              FSAsyncData *asyncData) {
-    ensureClient(client);
-    return real_FSMakeDirAsync(client, block, path, errorMask, asyncData);
+    return res;
 }
 
 DECL_FUNCTION(FSStatus, FSDelClient, FSClient *client, FSErrorFlag errorMask) {
-    if (gUsbldrSaveRedirectActive && client && *queueHandler(client) == 0) {
-        return FS_STATUS_OK;
+    FSStatus res = real_FSDelClient(client, errorMask);
+    if (res == FS_STATUS_OK && inGameMemory(client) && __atomic_load_n(&sGameClients, __ATOMIC_SEQ_CST) > 0) {
+        __atomic_fetch_sub(&sGameClients, 1, __ATOMIC_SEQ_CST);
     }
-    return real_FSDelClient(client, errorMask);
+    return res;
 }
 
-WUPS_MUST_REPLACE_FOR_PROCESS(FSOpenFileExAsync, WUPS_LOADER_LIBRARY_COREINIT, FSOpenFileExAsync, WUPS_FP_TARGET_PROCESS_GAME);
-WUPS_MUST_REPLACE_FOR_PROCESS(FSOpenDirAsync, WUPS_LOADER_LIBRARY_COREINIT, FSOpenDirAsync, WUPS_FP_TARGET_PROCESS_GAME);
-WUPS_MUST_REPLACE_FOR_PROCESS(FSGetStatAsync, WUPS_LOADER_LIBRARY_COREINIT, FSGetStatAsync, WUPS_FP_TARGET_PROCESS_GAME);
-WUPS_MUST_REPLACE_FOR_PROCESS(FSChangeDirAsync, WUPS_LOADER_LIBRARY_COREINIT, FSChangeDirAsync, WUPS_FP_TARGET_PROCESS_GAME);
-WUPS_MUST_REPLACE_FOR_PROCESS(FSMakeDirAsync, WUPS_LOADER_LIBRARY_COREINIT, FSMakeDirAsync, WUPS_FP_TARGET_PROCESS_GAME);
+DECL_FUNCTION(uint32_t, FSGetClientNum) {
+    if (gUsbldrSaveRedirectActive) {
+        return (uint32_t) __atomic_load_n(&sGameClients, __ATOMIC_SEQ_CST);
+    }
+    return real_FSGetClientNum();
+}
+
+WUPS_MUST_REPLACE_FOR_PROCESS(FSAddClientEx, WUPS_LOADER_LIBRARY_COREINIT, FSAddClientEx, WUPS_FP_TARGET_PROCESS_GAME);
 WUPS_MUST_REPLACE_FOR_PROCESS(FSDelClient, WUPS_LOADER_LIBRARY_COREINIT, FSDelClient, WUPS_FP_TARGET_PROCESS_GAME);
+WUPS_MUST_REPLACE_FOR_PROCESS(FSGetClientNum, WUPS_LOADER_LIBRARY_COREINIT, FSGetClientNum, WUPS_FP_TARGET_PROCESS_GAME);
