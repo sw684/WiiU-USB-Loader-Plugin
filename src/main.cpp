@@ -28,7 +28,7 @@
 
 WUPS_PLUGIN_NAME("WiiU USB Loader");
 WUPS_PLUGIN_DESCRIPTION("Runs games, updates and DLC from a FAT32 USB drive (usb:/wiiu/games) with the WiiU USB Loader app");
-WUPS_PLUGIN_VERSION("v0.7.1"); // keep in step with the app and the release tag
+WUPS_PLUGIN_VERSION("v0.7.2"); // keep in step with the app and the release tag
 WUPS_PLUGIN_AUTHOR("sw684");
 WUPS_PLUGIN_LICENSE("GPL");
 
@@ -55,6 +55,7 @@ void usbldrInitSaveFixes();            // freespace_hook.cpp
 // exit_guard.cpp: late calls on redirected handles while the game exits
 void usbldrExitGuardStart();
 void usbldrExitGuardEnds();
+void usbldrClientFixInit(); // client_fix.cpp: FS clients a game never set up
 
 // aoc_hooks.cpp: the DLC in usb:/wiiu/games/<game>/dlc, answered to the game's nn_aoc calls
 struct UsbldrDlc {
@@ -263,6 +264,7 @@ ON_APPLICATION_START() {
     if (!isDailyLog(OSGetTitleID())) return; // everything else is left alone
     sLogInit = WHBLogUdpInit();
     WHBLogCafeInit();
+    usbldrClientFixInit();
     setUp();
 }
 

@@ -24,6 +24,7 @@ Keep the version the same in all three: `WUPS_PLUGIN_VERSION` in `src/main.cpp`,
 - `src/aoc_hooks.cpp`: the DLC isn't installed, so `nn_aoc` is hooked to list, open and report it as purchased.
 - `src/freespace_hook.cpp`: free-space checks on `/vol/save` would hit Daily Log's real save area (Captain Toad: error 199-9998); they are answered for the SD card instead.
 - `src/exit_guard.cpp`: when a game exits, threads still running (MK8's movie player) can call FS on ContentRedirection handles after the module has stopped. The real FS treats those handles as invalid, which is always fatal (error 150-3039 style crash). The plugin hooks `__PPCExit` (it runs before Aroma's) and completes those calls as `FS_STATUS_CANCELLED`.
+- `src/client_fix.cpp`: some games use FS clients they never set up with `FSAddClient` (Shantae: Half-Genie Hero: its file thread's client, the one it gives ErrEula, and one more it only deletes). ContentRedirection serves `/vol/content` without the real client, but the first file the real FS has to open jumps through the client's empty command-queue handler (crash at address 0 in ContentRedirection's IO thread), and deleting one at exit marks it fatal and the exit hangs. The plugin adds such a client on its first open/stat/chdir/mkdir, and deleting one that was never set up just succeeds. Why those games skip `FSAddClient` when run in place of Daily Log is not known.
 - `src/usb_disc.*`, `usb_partition.*` and `libfat/`: identical copies of the app's. Change both repos.
 - `debug/*.disabled`: tracing hooks used during development; rename to `.cpp` under `src/` to use them.
 
@@ -54,7 +55,7 @@ Real hardware running Aroma only.
 
 - **Install:** copy `WiiUUSBLoader.wps` over FTP (ftpiiu, port 21, SD card at `/fs/vol/external01/`) from the Wii U Menu (FTP is busy while a game runs), then power the console fully off and on. Sending the `.wps` with wiiload also loads it, until the next power cycle.
 - **Logs:** `LOG()` goes to UDP 4405 (`udplog.py`) and to the console's OSReport log on TCP 7965 (`tcplog.py`), as `[usbloadiine plugin]` lines. Crash reports show up only in the TCP log.
-- **Good regression games:** MK8 (update + DLC, quit during the intro movie to test the exit guard), Captain Toad (save free-space check), DK Tropical Freeze (memory), a DLC game such as Taiko no Tatsujin, and Breath of the Wild (thousands of files per folder: loading speed).
+- **Good regression games:** MK8 (update + DLC, quit during the intro movie to test the exit guard), Captain Toad (save free-space check), DK Tropical Freeze (memory), a DLC game such as Taiko no Tatsujin, Breath of the Wild (thousands of files per folder: loading speed), and Shantae: Half-Genie Hero (FS clients it never set up; quit to the menu too).
 - After a game, check the Wii U Menu and a second game still work: most past bugs showed up on exit or on the next launch.
 
 ## Rules
