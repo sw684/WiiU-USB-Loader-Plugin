@@ -117,6 +117,19 @@ int	FAT_setAttr(const char *file, uint8_t attr );
 
 #define LIBFAT_FEOS_MULTICWD
 
+// WUA Loader: where an open file (a libfat devoptab fileStruct) lies on the disc, as runs of contiguous
+// sectors (in the partition's sector size, absolute on the disc). Returns the number of runs, or -1 if the file
+// has more than maxExtents runs or its cluster chain is broken.
+typedef struct {
+	uint64_t fileOffset; // byte offset in the file where this run starts
+	uint64_t sector;     // first sector on the disc
+	uint64_t sectors;    // length of the run in sectors
+} FAT_EXTENT;
+int fatFileExtents(void *fileStruct, FAT_EXTENT *out, int maxExtents, uint32_t *bytesPerSector, const DISC_INTERFACE **disc);
+// Sets an open file's read position like a seek, but finds the cluster from the file's runs (fatFileExtents)
+// instead of walking the FAT cluster chain. Returns 0, or -1 (position at or past the end, or not in the runs).
+int fatFileSetPosition(void *fileStruct, uint32_t position, const FAT_EXTENT *ext, int count);
+
 #ifdef __cplusplus
 }
 #endif

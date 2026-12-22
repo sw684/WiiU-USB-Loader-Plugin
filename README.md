@@ -26,6 +26,7 @@ Only when the app has started a game (`sd:/wiiu/usbloader/pending.txt`); other t
 - redirects through [ContentRedirectionModule](https://github.com/wiiu-env/ContentRedirectionModule):
   `/vol/content` to the game's `content/` (with `update/content` on top), the DLC to `dlc/content`, and
   `/vol/save` to `sd:/wiiu/usbloader/saves/<title id>`;
+- for a game in a `.wua` file, reads those files straight from the archive (`src/wua_device.cpp`, `wua/`);
 - reports the DLC as installed and owned (`src/aoc_hooks.cpp`);
 - fixes save calls that redirected saves get wrong (`src/freespace_hook.cpp`);
 - after the game exits, cancels its late file calls on USB files, which would otherwise crash with error 150-3039
@@ -66,4 +67,5 @@ With Docker instead: `docker build . -t wiiuusbloader-plugin-builder`, then
 
 ## License
 
-GPL-3.0, see [LICENSE](LICENSE). `libfat/` keeps its own BSD-style license.
+GPL-3.0, see [LICENSE](LICENSE). `libfat/` keeps its own BSD-style license; the zstd decoder in `wua/` is under
+[zstd's BSD license](wua/zstd-LICENSE).

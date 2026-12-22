@@ -21,9 +21,9 @@ WUMS_ROOT := $(DEVKITPRO)/wums
 #-------------------------------------------------------------------------------
 TARGET		:=	WiiUUSBLoader
 BUILD		:=	build
-SOURCES		:=	src
+SOURCES		:=	src wua
 DATA		:=	data
-INCLUDES	:=	src libfat/include
+INCLUDES	:=	src wua libfat/include
 
 #-------------------------------------------------------------------------------
 # options for code generation

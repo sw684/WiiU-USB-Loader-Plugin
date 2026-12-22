@@ -11,6 +11,8 @@ built automatically by the top-level Makefile. Changes for WiiU USB Loader:
   of files (Breath of the Wild) were re-read from the drive for each file (50-250 ms per lookup). The first lookup
   in a directory now reads it once into a hash table (up to 12 MiB in all), and later lookups, including names that
   aren't there, need no disc access. Anything that changes a directory entry drops the indexes.
+- `source/extents.c` (and `include/fat.h`): `fatFileExtents` lists the sectors an open file occupies and
+  `fatFileSetPosition` seeks with that list, for fast jumps in multi-GB `.wua` chunks.
 - `source/mem_allocate.h`: `_FAT_mem_align` returns 64-byte aligned memory on Wii U (IOS needs it for USB reads).
 - `include/iosuhax_disc_interface.h`: maps the libiosuhax disc interface names to libmocha's.
 

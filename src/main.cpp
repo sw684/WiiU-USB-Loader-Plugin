@@ -2,12 +2,15 @@
 // When the launcher has started a WiiU USB Loader game (Daily Log as host, code served by the Mocha fork), this plugin
 // runs at that app's start and redirects:
 //   /vol/content -> usb:/wiiu/games/<game>/content   (FAT32 USB read with libfat over Mocha's raw USB access)
+//                   or <base title>/content in usb:/wiiu/wua/<archive>, decompressed here (wua_device.cpp, wua/)
 //   /vol/save    -> sd:/wiiu/usbloader/saves/<id>
-// The launcher leaves sd:/wiiu/usbloader/pending.txt (line 1: game folder name, line 2: id). The plugin deletes it
+// The launcher leaves sd:/wiiu/usbloader/pending.txt (line 1: game folder or
+// archive name, line 2: id, line 3: options). The plugin deletes it
 // once used, so an ordinary Daily Log start is never touched.
 // Rule: nothing here that can run on a game thread may log or use printf (newlib reent crash, phase 4 run 11).
 #include "usb_disc.h"
 #include "usb_partition.h"
+#include "wua_device.h"
 
 #include <content_redirection/redirection.h>
 #include <coreinit/debug.h>
@@ -27,8 +30,8 @@
 #include <sys/stat.h>
 
 WUPS_PLUGIN_NAME("WiiU USB Loader");
-WUPS_PLUGIN_DESCRIPTION("Runs games, updates and DLC from a FAT32 USB drive (usb:/wiiu/games) with the WiiU USB Loader app");
-WUPS_PLUGIN_VERSION("v0.7.2"); // keep in step with the app and the release tag
+WUPS_PLUGIN_DESCRIPTION("Runs games, updates and DLC from a FAT32 USB drive (usb:/wiiu/games folders, usb:/wiiu/wua .wua files) with the WiiU USB Loader app");
+WUPS_PLUGIN_VERSION("v0.8.0"); // keep in step with the app and the release tag
 WUPS_PLUGIN_AUTHOR("sw684");
 WUPS_PLUGIN_LICENSE("GPL");
 
@@ -41,7 +44,8 @@ WUPS_USE_WUT_DEVOPTAB(); // gives the plugin fs:/vol/external01 (SD card)
 static bool sLogInit          = false;
 static bool sMochaInit        = false;
 static bool sFatMounted       = false;
-static bool sDeviceAdded      = false;
+static bool sWuaOpen          = false;
+static const char *sDevice    = nullptr; // device given to ContentRedirection: USB_DEV ":" or WUA_DEV ":"
 static CRLayerHandle sContent = 0;
 static CRLayerHandle sUpdate  = 0;
 static CRLayerHandle sDlc     = 0;
@@ -92,10 +96,26 @@ static void cleanup() {
     if (sDlc) { ContentRedirection_RemoveFSLayer(sDlc); sDlc = 0; }
     if (sUpdate) { ContentRedirection_RemoveFSLayer(sUpdate); sUpdate = 0; }
     if (sContent) { ContentRedirection_RemoveFSLayer(sContent); sContent = 0; }
-    if (sDeviceAdded) {
+    if (sDevice) {
         int res = -1;
-        ContentRedirection_RemoveDevice(USB_DEV ":", &res);
-        sDeviceAdded = false;
+        ContentRedirection_RemoveDevice(sDevice, &res);
+        sDevice = nullptr;
+    }
+    if (sWuaOpen) {
+        uint64_t blocks, reads, raw;
+        wuaDeviceStats(&blocks, &reads, &raw);
+        LOG("WUA: %llu blocks decompressed (%llu MB), %llu archive reads (%llu MB)", (unsigned long long) blocks,
+            (unsigned long long) (blocks * 64 / 1024), (unsigned long long) reads, (unsigned long long) (raw >> 20));
+        bool ra;
+        uint64_t fromBuffer, direct, ahead;
+        wuaDeviceReadAheadStats(&ra, &fromBuffer, &direct, &ahead);
+        if (ra)
+            LOG("read-ahead: %llu MB served from its buffers, %llu MB read directly, %llu MB read ahead",
+                (unsigned long long) (fromBuffer >> 20), (unsigned long long) (direct >> 20), (unsigned long long) (ahead >> 20));
+        else
+            LOG("read-ahead: off (out of memory)");
+        wuaDeviceClose();
+        sWuaOpen = false;
     }
     if (sFatMounted) {
         fatUnmount(USB_DEV);
@@ -123,21 +143,70 @@ static int usbOpen(struct _reent *r, void *fs, const char *path, int flags, int 
 // libfat also lists FAT's "." and ".." entries, which the Wii U file system never returns and ContentRedirection
 // passes on as directories: a game that walks its content tree (Donkey Kong Country: Tropical Freeze) recursed into
 // "./././..." until its allocator failed. Skip them.
+//
+// With an update, a base content folder also leaves out what the update's folder of the same path has. The merge layer
+// lists the update's entries first and should skip those names in the base folder, but ContentRedirectionModule
+// (v0.2.9, FSWrapperMergeDirsWithParent) decides that with a flag in malloc'd memory it never sets: with leftover
+// data there, a name was listed twice. Donkey Kong Country: Tropical Freeze then registered every level twice and
+// crashed, depending on what was in memory.
+#define DIR_EXTRA_ALIGN 8
+struct DirExtra { size_t len; char path[512]; }; // the update's folder and a '/', len 0: nothing to leave out
+static char sMergeBase[512], sMergeUpd[512];     // content folders with the device name; empty: no update
+
+static size_t dirExtraOffset() { return (sFatDev->dirStateSize + DIR_EXTRA_ALIGN - 1) & ~(size_t) (DIR_EXTRA_ALIGN - 1); }
+static DirExtra *dirExtra(DIR_ITER *ds) { return (DirExtra *) ((char *) ds->dirStruct + dirExtraOffset()); }
+
+static DIR_ITER *usbDirOpen(struct _reent *r, DIR_ITER *ds, const char *path) {
+    DirExtra *x = dirExtra(ds);
+    x->len      = 0;
+    const size_t b = strlen(sMergeBase), u = strlen(sMergeUpd);
+    if (b && strncmp(path, sMergeBase, b) == 0 && (path[b] == 0 || path[b] == '/')) {
+        const size_t rest = strlen(path + b);
+        if (u + rest + 2 <= sizeof x->path) {
+            memcpy(x->path, sMergeUpd, u);
+            memcpy(x->path + u, path + b, rest + 1);
+            struct stat st;
+            if (sFatDev->stat_r(r, x->path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                x->len = u + rest;
+                if (x->path[x->len - 1] != '/') x->path[x->len++] = '/';
+            }
+            r->_errno = 0;
+        }
+    }
+    return sFatDev->diropen_r(r, ds, path);
+}
+
+static bool inUpdate(struct _reent *r, DirExtra *x, const char *name) {
+    const size_t n = strlen(name);
+    if (!x->len || x->len + n >= sizeof x->path) return false;
+    memcpy(x->path + x->len, name, n + 1);
+    struct stat st;
+    return sFatDev->stat_r(r, x->path, &st) == 0;
+}
+
 static int usbDirNext(struct _reent *r, DIR_ITER *ds, char *filename, struct stat *st) {
     int res;
     do {
         r->_errno = 0;
         res       = sFatDev->dirnext_r(r, ds, filename, st);
-    } while (res == 0 && filename[0] == '.' && (filename[1] == 0 || (filename[1] == '.' && filename[2] == 0)));
+    } while (res == 0 && ((filename[0] == '.' && (filename[1] == 0 || (filename[1] == '.' && filename[2] == 0))) ||
+                          inUpdate(r, dirExtra(ds), filename)));
     if (res == -1 && r->_errno == 0) r->_errno = ENOENT;
     return res;
+}
+
+// A folder in the archive (path "wualdr:/...") or on the USB drive.
+static bool dirExists(const char *path) {
+    if (sWuaOpen) return wuaDeviceIsDir(path + strlen(WUA_DEV ":/"));
+    struct stat st;
+    return stat(path, &st) == 0;
 }
 
 static void setUp() {
     // Only for a pending WiiU USB Loader launch.
     FILE *f = fopen(PENDING_FILE, "r");
     if (!f) return;
-    char game[256] = "", id[64] = "", opts[64] = "";
+    char game[258] = "", id[64] = "", opts[512] = ""; // 256: a 254-character name and its line end
     if (!fgets(game, sizeof game, f) || !fgets(id, sizeof id, f)) {
         fclose(f);
         LOG("pending.txt malformed");
@@ -145,7 +214,8 @@ static void setUp() {
         return;
     }
     // Line 3 (optional), space-separated: "update" when the launcher used update/code, and
-    // "dlc=<title id>,<version>,<group id>" when the game folder has a matching dlc/.
+    // "dlc=<title id>,<version>,<group id>" when the game folder has a matching dlc/. For a WUA: "wua=<base title
+    // folder>", "update=<title folder>", the same dlc=, and "dlcdir=<title folder>".
     if (!fgets(opts, sizeof opts, f)) opts[0] = 0;
     fclose(f);
     remove(PENDING_FILE); // one launch only
@@ -153,12 +223,18 @@ static void setUp() {
     id[strcspn(id, "\r\n")]     = 0;
     opts[strcspn(opts, "\r\n")] = 0;
     bool useUpdate = false, useDlc = false;
+    char wuaBase[64] = "", wuaUpd[64] = "", wuaDlc[64] = "";
     unsigned long long dlcTid = 0;
     unsigned dlcVer = 0, dlcGroup = 0;
     for (char *save = nullptr, *tok = strtok_r(opts, " ", &save); tok; tok = strtok_r(nullptr, " ", &save)) {
         if (strcmp(tok, "update") == 0) useUpdate = true;
+        else if (strncmp(tok, "update=", 7) == 0) { useUpdate = true; snprintf(wuaUpd, sizeof wuaUpd, "%s", tok + 7); }
+        else if (strncmp(tok, "wua=", 4) == 0) snprintf(wuaBase, sizeof wuaBase, "%s", tok + 4);
+        else if (strncmp(tok, "dlcdir=", 7) == 0) snprintf(wuaDlc, sizeof wuaDlc, "%s", tok + 7);
         else if (sscanf(tok, "dlc=%llx,%u,%x", &dlcTid, &dlcVer, &dlcGroup) == 3) useDlc = true;
     }
+    const bool isWua = wuaBase[0] != 0;
+    if (isWua && ((useUpdate && !wuaUpd[0]) || (useDlc && !wuaDlc[0]))) { LOG("pending.txt malformed"); return; }
     LOG("Pending game: %s (%s)%s%s", game, id, useUpdate ? " with update" : "", useDlc ? " with DLC" : "");
 
     if (Mocha_InitLibrary() != MOCHA_RESULT_SUCCESS) { LOG("Mocha_InitLibrary failed"); return; }
@@ -166,7 +242,9 @@ static void setUp() {
 
     const DISC_INTERFACE *usb = &UsbLdr_usb_disc_interface;
     if (!usb->startup() || !usb->isInserted()) { LOG("No USB drive"); cleanup(); return; }
-    if (!usbMountFat(USB_DEV, usb, 32)) { // 1 MB cache for the FAT and small reads (directory lookups use libfat's name index)
+    // Folder games: 1 MB cache for the FAT and small reads (directory lookups use libfat's name index). A WUA has its
+    // own directory in memory and its big reads bypass the cache: 256 KB.
+    if (!usbMountFat(USB_DEV, usb, isWua ? 8 : 32)) {
         LOG("libfat mount failed");
         usb->shutdown();
         cleanup();
@@ -176,23 +254,37 @@ static void setUp() {
 
     const devoptab_t *dev = GetDeviceOpTab(USB_DEV ":/");
     if (!dev || strcmp(dev->name, USB_DEV) != 0) { LOG("devoptab for " USB_DEV " not found"); cleanup(); return; }
+    // What ContentRedirection gets: the archive as a read-only device, or libfat's device with fixes.
+    const devoptab_t *crDev = &sUsbDev;
+    if (isWua) {
+        char path[512], err[160];
+        snprintf(path, sizeof path, USB_DEV ":/wiiu/wua/%s", game);
+        if (!wuaDeviceOpen(dev, path, err, sizeof err)) { LOG("can't open %s: %s", path, err); cleanup(); return; }
+        sWuaOpen   = true;
+        int chunks = 0, mapped = wuaDeviceMappedChunks(&chunks);
+        LOG("%s: %d chunk(s), %d with fast seeks (sector map)", game, chunks, mapped);
+        crDev = wuaDeviceTab();
+    }
     // Same name and deviceData as libfat's own entry, so libfat still finds its partition.
     sFatDev           = dev;
     sUsbDev           = *dev;
     sUsbDev.open_r    = usbOpen;
     sUsbDev.dirnext_r = usbDirNext;
+    sUsbDev.diropen_r = usbDirOpen;
+    sUsbDev.dirStateSize = dirExtraOffset() + sizeof(DirExtra);
+    sMergeBase[0] = sMergeUpd[0] = 0;
     int res           = -1;
-    if (ContentRedirection_AddDevice(&sUsbDev, &res) != CONTENT_REDIRECTION_RESULT_SUCCESS || res < 0) {
+    if (ContentRedirection_AddDevice(crDev, &res) != CONTENT_REDIRECTION_RESULT_SUCCESS || res < 0) {
         LOG("ContentRedirection_AddDevice failed (%d)", res);
         cleanup();
         return;
     }
-    sDeviceAdded = true;
+    sDevice = isWua ? WUA_DEV ":" : USB_DEV ":";
 
     char content[512];
-    snprintf(content, sizeof content, USB_DEV ":/wiiu/games/%s/content", game);
-    struct stat st;
-    if (stat(content, &st) != 0) { LOG("%s not found", content); cleanup(); return; }
+    if (isWua) snprintf(content, sizeof content, WUA_DEV ":/%s/content", wuaBase);
+    else snprintf(content, sizeof content, USB_DEV ":/wiiu/games/%s/content", game);
+    if (!dirExists(content)) { LOG("%s not found", content); cleanup(); return; }
     ContentRedirectionStatus cr = ContentRedirection_AddFSLayer(&sContent, "WiiU USB Loader content", content, FS_LAYER_TYPE_CONTENT_REPLACE);
     if (cr != CONTENT_REDIRECTION_RESULT_SUCCESS) { LOG("content layer failed: %s", ContentRedirection_GetStatusStr(cr)); cleanup(); return; }
     LOG("/vol/content -> %s", content);
@@ -201,8 +293,9 @@ static void setUp() {
     // newest layer first and a merge layer falls through to the layers below for files it doesn't have.
     if (useUpdate) {
         char upd[512];
-        snprintf(upd, sizeof upd, USB_DEV ":/wiiu/games/%s/update/content", game);
-        if (stat(upd, &st) != 0) {
+        if (isWua) snprintf(upd, sizeof upd, WUA_DEV ":/%s/content", wuaUpd);
+        else snprintf(upd, sizeof upd, USB_DEV ":/wiiu/games/%s/update/content", game);
+        if (!dirExists(upd)) {
             LOG("%s not found, base content only", upd);
         } else if ((cr = ContentRedirection_AddFSLayer(&sUpdate, "WiiU USB Loader update", upd, FS_LAYER_TYPE_CONTENT_MERGE)) != CONTENT_REDIRECTION_RESULT_SUCCESS) {
             LOG("update layer failed: %s", ContentRedirection_GetStatusStr(cr));
@@ -210,6 +303,12 @@ static void setUp() {
             return;
         } else {
             LOG("/vol/content + %s (merge)", upd);
+            if (isWua) {
+                wuaDeviceSetMerge(content + strlen(WUA_DEV ":/"), upd + strlen(WUA_DEV ":/"));
+            } else {
+                snprintf(sMergeBase, sizeof sMergeBase, "%s", content);
+                snprintf(sMergeUpd, sizeof sMergeUpd, "%s", upd);
+            }
         }
     }
 
@@ -217,9 +316,10 @@ static void setUp() {
     // (FS_LAYER_TYPE_AOC_* can't be used: it asks the real nn_aoc for the path, which fails for DLC that isn't installed.)
     if (useDlc) {
         char dlc[512], target[64];
-        snprintf(dlc, sizeof dlc, USB_DEV ":/wiiu/games/%s/dlc/content", game);
+        if (isWua) snprintf(dlc, sizeof dlc, WUA_DEV ":/%s/content", wuaDlc);
+        else snprintf(dlc, sizeof dlc, USB_DEV ":/wiiu/games/%s/dlc/content", game);
         snprintf(target, sizeof target, "/vol/aoc%016llx", dlcTid);
-        if (stat(dlc, &st) != 0) {
+        if (!dirExists(dlc)) {
             LOG("%s not found, no DLC", dlc);
         } else if ((cr = ContentRedirection_AddFSLayerEx(&sDlc, "WiiU USB Loader DLC", target, dlc, FS_LAYER_TYPE_EX_REPLACE_DIRECTORY)) !=
                    CONTENT_REDIRECTION_RESULT_SUCCESS) {

@@ -21,6 +21,7 @@ Keep the version the same in all three: `WUPS_PLUGIN_VERSION` in `src/main.cpp`,
   - DLC (`/vol/aoc<title id>`) -> `dlc/content`
   - `/vol/save` -> `sd:/wiiu/usbloader/saves/<id>`
   It also wraps libfat's devoptab with fixes ContentRedirection needs (open returns 0, errno at end of directory, no `.`/`..` entries).
+- `src/wua_device.cpp`, `wua/`: a game from a `.wua` (pending.txt line 3 has `wua=`). The archive is opened through libfat's devoptab and given to ContentRedirection as the read-only device `wualdr`; the layers point at `wualdr:/<title folder>/content`. Reads are serialised with an OSMutex and never allocate, so they are safe on game threads. `wua/` is identical to the app's: change both.
 - `src/aoc_hooks.cpp`: the DLC isn't installed, so `nn_aoc` is hooked to list, open and report it as purchased.
 - `src/freespace_hook.cpp`: free-space checks on `/vol/save` would hit Daily Log's real save area (Captain Toad: error 199-9998); they are answered for the SD card instead.
 - `src/exit_guard.cpp`: when a game exits, threads still running (MK8's movie player) can call FS on ContentRedirection handles after the module has stopped. The real FS treats those handles as invalid, which is always fatal (error 150-3039 style crash). The plugin hooks `__PPCExit` (it runs before Aroma's) and completes those calls as `FS_STATUS_CANCELLED`.
@@ -31,6 +32,10 @@ Keep the version the same in all three: `WUPS_PLUGIN_VERSION` in `src/main.cpp`,
 ## Rules for code in this plugin
 
 - **No logging, printf or other newlib calls on game threads** (devoptab wrappers, FS hooks, exit guard). They crashed games (newlib reent). `OSReport` is safe; `LOG()` only runs at app start and end.
+- **ContentRedirectionModule's merge layer can list a name twice** (v0.2.9, `FSWrapperMergeDirsWithParent`: the
+  `isMarkedAsDeleted` flag is in malloc'd memory that is never set). DK Tropical Freeze then registered all 64 levels
+  twice and crashed about 18 s after launch, on some launches only. So with an update, the base content's listings leave
+  out names the update's folder has: `usbDirNext` in `main.cpp`, `devDirNext` in `wua_device.cpp`.
 - Don't patch `nn_save` functions: that crashed the Wii U Menu. Patch coreinit's FS functions, only in the game process, only while a game is set up.
 - Everything must be undone when the game ends (layers removed, devoptab removed, USB shut down), or the next app or the Wii U Menu can crash.
 
