@@ -80,7 +80,7 @@ WuaReadAhead *wuaReadAheadCreate(WuaReadFn source, void *sourceUser, uint64_t to
     OSInitCond(&ra->changed);
     memset(ra->thread, 0, sizeof(OSThread));
     // Priority a little above the default 16, so the next USB request goes out as soon as the previous one is done.
-    if (!OSCreateThread(ra->thread, worker, 0, ra, ra->stack + STACK_SIZE, STACK_SIZE, 15,
+    if (!OSCreateThread(ra->thread, (OSThreadEntryPointFn) worker, 0, (void *) ra, ra->stack + STACK_SIZE, STACK_SIZE, 15,
                         OS_THREAD_ATTRIB_AFFINITY_ANY))
         goto fail;
     OSSetThreadName(ra->thread, "WUA read-ahead");
