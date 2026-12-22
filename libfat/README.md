@@ -6,6 +6,9 @@ built automatically by the top-level Makefile. Changes for WiiU USB Loader:
 - `source/cache.c`, `source/cache.h`: reads of whole sectors skip the 32 KiB cache pages and go to the drive in
   one request (USB requests cost ~3 ms each, so this is 3-4x faster for game data). Reads into a buffer that isn't
   64-byte aligned go through a 1 MiB aligned bounce buffer instead of libmocha's per-read allocation.
+  Writes of whole sectors at least a cache page long go straight to the drive too.
+- `source/partition.c`, `source/file_allocation_table.c`: the search for free clusters starts at the drive's own hint
+  (FSInfo) instead of the first cluster, and skips ahead by the drive's free count if the hint is no good.
 - `source/directory.c` (and `directory.h`, `partition.c`, `partition.h`, `fatfile.c`): a name index per directory.
   FAT directories have no index, so every lookup read the directory from its start; game folders with thousands
   of files (Breath of the Wild) were re-read from the drive for each file (50-250 ms per lookup). The first lookup

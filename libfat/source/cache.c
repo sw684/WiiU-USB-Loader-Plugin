@@ -313,6 +313,37 @@ bool _FAT_cache_writeSectors (CACHE* cache, sec_t sector, sec_t numSectors, cons
 	CACHE_ENTRY* entry;
 	const uint8_t *src = (const uint8_t *)buffer;
 
+	// WiiU USB Loader: large writes go straight to the disc in chunks of up to 1 MiB, instead of reading and writing
+	// one cache page at a time. Cached pages in the range are written back if dirty (they can hold neighbouring
+	// sectors) and dropped, because the disc is about to be newer than they are.
+	if(numSectors >= cache->sectorsPerPage) {
+		const sec_t maxChunk = BOUNCE_BYTES / cache->bytesPerSector;
+		unsigned int i;
+		for(i=0;i<cache->numberOfPages;i++) {
+			CACHE_ENTRY *e = &cache->cacheEntries[i];
+			if(e->sector == CACHE_FREE || e->sector >= sector + numSectors || e->sector + e->count <= sector) continue;
+			if(e->dirty && !_FAT_disc_writeSectors(cache->disc,e->sector,e->count,e->cache)) return false;
+			e->dirty = false;
+			e->sector = CACHE_FREE;
+			e->count = 0;
+			e->last_access = 0;
+		}
+		while(numSectors>0) {
+			sec_t n = numSectors > maxChunk ? maxChunk : numSectors;
+			const uint8_t *from = src;
+			if(((uintptr_t)src & 0x3F) && cache->bounceSectors) {
+				if(n > cache->bounceSectors) n = cache->bounceSectors;
+				memcpy(cache->bounce,src,n*cache->bytesPerSector);
+				from = cache->bounce;
+			}
+			if(!_FAT_disc_writeSectors(cache->disc,sector,n,from)) return false;
+			src += n*cache->bytesPerSector;
+			sector += n;
+			numSectors -= n;
+		}
+		return true;
+	}
+
 	while(numSectors>0)
 	{
 		entry = _FAT_cache_getPage(cache,sector);

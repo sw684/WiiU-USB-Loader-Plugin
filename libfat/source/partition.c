@@ -416,6 +416,10 @@ void _FAT_partition_readFSinfo(PARTITION * partition)
 			partition->fat.numberFreeCluster = u8array_to_u32(sectorBuffer, FSIB_numberOfFreeCluster);
 		}
 		partition->fat.numberLastAllocCluster = u8array_to_u32(sectorBuffer, FSIB_numberLastAllocCluster);
+		// WiiU USB Loader: look for free clusters from the drive's own hint. From the first cluster, the first write on
+		// a well-filled multi-TB drive would read through most of the FAT (the search wraps around if it has to).
+		if (partition->fat.numberLastAllocCluster >= CLUSTER_FIRST && partition->fat.numberLastAllocCluster <= partition->fat.lastCluster)
+			partition->fat.firstFree = partition->fat.numberLastAllocCluster;
 	}
 	_FAT_mem_free(sectorBuffer);
 }

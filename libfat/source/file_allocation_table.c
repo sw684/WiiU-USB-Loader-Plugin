@@ -229,9 +229,18 @@ uint32_t _FAT_fat_linkFreeCluster(PARTITION* partition, uint32_t cluster) {
 		firstFree = CLUSTER_FIRST;
 	}
 
+	// WiiU USB Loader: the drive's hint can be missing or old and point into a long run of used clusters. After 64K used
+	// ones, go on once from where the used clusters would end if they were packed together (from the drive's free
+	// count). If there is nothing free from there on, the search still wraps around and covers everything.
+	uint32_t searched = 0;
+	uint32_t packedEnd = 0;
+	if (partition->fat.numberFreeCluster > 0 && partition->fat.numberFreeCluster < lastCluster)
+		packedEnd = lastCluster + 1 - partition->fat.numberFreeCluster;
+
 	// Search until a free cluster is found
 	while (_FAT_fat_nextCluster(partition, firstFree) != CLUSTER_FREE) {
 		firstFree++;
+		if (++searched == 0x10000 && packedEnd > firstFree) firstFree = packedEnd;
 		if (firstFree > lastCluster) {
 			if (loopedAroundFAT) {
 				// If couldn't get a free cluster then return an error
