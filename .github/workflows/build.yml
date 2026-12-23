@@ -43,6 +43,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: WiiU USB Loader plugin ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }} # v1.2.3-test: not shown as the latest release
           generate_release_notes: true
           body: |
             **Install:** unzip to the root of the SD card (puts `WiiUUSBLoader.wps` in `sd:/wiiu/environments/aroma/plugins/`), then power the console off and on.
