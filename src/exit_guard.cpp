@@ -10,11 +10,18 @@
 // then on, calls on redirected handles are completed right away as FS_STATUS_CANCELLED (the status of a cancelled
 // request, which never goes fatal) without reaching the real FS. The hooked functions are the ones
 // ContentRedirectionModule hooks; the sync variants go through them.
+//
+// Some games use the buffer of a cancelled read anyway (MK8's BackgroundLoad thread crashed 6 ms after the guard came
+// on). So a game thread that makes such a call is first paused: the OS stops all remaining threads about 0.1 s later.
+// Only if the process is still there after PAUSE_MS (the exit may be waiting for that thread) is the call cancelled.
+// Not paused: the exiting thread itself, and calls with a callback (they may come from the thread that runs callbacks).
 #include <coreinit/cache.h>
 #include <coreinit/debug.h>
 #include <coreinit/filesystem.h>
 #include <coreinit/filesystem_fsa.h>
 #include <coreinit/messagequeue.h>
+#include <coreinit/thread.h>
+#include <coreinit/time.h>
 #include <cstring>
 #include <wups.h>
 
@@ -22,14 +29,20 @@ extern bool gUsbldrSaveRedirectActive; // freespace_hook.cpp: true while a USB g
 
 static volatile bool sExiting      = false;
 static volatile uint32_t sCancelled = 0;
+static OSThread *volatile sExitThread = nullptr; // the thread that runs the exit
+
+#define PAUSE_MS 3000
 
 void usbldrExitGuardStart() {
-    sExiting   = false;
-    sCancelled = 0;
+    sExiting    = false;
+    sCancelled  = 0;
+    sExitThread = nullptr;
 }
 
 static void arm(const char *where) {
     if (!sExiting && gUsbldrSaveRedirectActive) {
+        sExitThread = OSGetCurrentThread();
+        OSMemoryBarrier();
         sExiting = true;
         OSReport("[usbldr exit] guard on (%s)\n", where);
     }
@@ -43,6 +56,20 @@ void usbldrExitGuardEnds() {
 
 static inline bool guarded(uint32_t handle) {
     return sExiting && (handle & 0xF0000000) == 0x30000000;
+}
+
+// See the top of the file. OSReport is safe on game threads.
+static void pauseThread(const char *call, const FSAsyncData *asyncData) {
+    OSThread *self   = OSGetCurrentThread();
+    const char *name = OSGetThreadName(self);
+    if (!name) name = "?";
+    if (self == sExitThread || (asyncData && asyncData->callback)) {
+        OSReport("[usbldr exit] %s on \"%s\": cancelled, not paused\n", call, name);
+        return;
+    }
+    OSReport("[usbldr exit] %s on \"%s\": paused\n", call, name);
+    OSSleepTicks(OSMillisecondsToTicks(PAUSE_MS));
+    OSReport("[usbldr exit] %s on \"%s\": still running after %d ms, cancelled\n", call, name, PAUSE_MS);
 }
 
 // Completes an async FS request with the given status, as coreinit does: the result goes to the request's message
@@ -68,8 +95,11 @@ static FSStatus complete(FSClient *client, FSCmdBlock *block, FSAsyncData *async
     return FS_STATUS_OK;
 }
 
-#define CANCEL_IF_GUARDED(h) \
-    if (guarded(h)) return complete(client, block, asyncData, FS_STATUS_CANCELLED)
+#define CANCEL_IF_GUARDED(h)                                                  \
+    if (guarded(h)) {                                                         \
+        pauseThread(__FUNCTION__, asyncData);                                 \
+        return complete(client, block, asyncData, FS_STATUS_CANCELLED);       \
+    }
 
 // Not declared by wut
 extern "C" FSStatus FSIsEofAsync(FSClient *client, FSCmdBlock *block, FSFileHandle handle, FSErrorFlag errorMask, FSAsyncData *asyncData);
