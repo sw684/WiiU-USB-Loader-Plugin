@@ -26,7 +26,7 @@ Only when the app has started a game (`sd:/wiiu/usbloader/pending.txt`); other t
 - redirects through [ContentRedirectionModule](https://github.com/wiiu-env/ContentRedirectionModule):
   `/vol/content` to the game's `content/` (with `update/content` on top), the DLC to `dlc/content`, and
   `/vol/save` to `sd:/wiiu/usbloader/saves/<title id>`;
-- for a game in a `.wua` file, reads those files straight from the archive (`src/wua_device.cpp`, `wua/`);
+- for a game in a `.wua` file (also in `usb:/wiiu/games/`), reads those files straight from the archive (`src/wua_device.cpp`, `wua/`);
 - reports the DLC as installed and owned (`src/aoc_hooks.cpp`);
 - fixes save calls that redirected saves get wrong (`src/freespace_hook.cpp`);
 - after the game exits, cancels its late file calls on USB files, which would otherwise crash with error 150-3039
