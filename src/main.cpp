@@ -1,13 +1,14 @@
 // WiiU USB Loader plugin.
 // When the launcher has started a WiiU USB Loader game (Daily Log as host, code served by the app's IOSU part), this plugin
 // runs at that app's start and redirects:
-//   /vol/content -> usb:/wiiu/games/<game>/content   (FAT32 USB read with libfat over Mocha's raw USB access)
+//   /vol/content -> usb:/wiiu/games/<game>/content   (FAT32 or NTFS USB drive, over Mocha's raw USB access)
 //                   or <base title>/content in usb:/wiiu/games/<archive>, decompressed here (wua_device.cpp, wua/)
 //   /vol/save    -> sd:/wiiu/usbloader/saves/<id>
 // The launcher leaves sd:/wiiu/usbloader/pending.txt (line 1: game folder or
 // archive name, line 2: id, line 3: options). The plugin deletes it
 // once used, so an ordinary Daily Log start is never touched.
 // Rule: nothing here that can run on a game thread may log or use printf (newlib reent crash, phase 4 run 11).
+#include "ntfs_dev.h"
 #include "usb_disc.h"
 #include "usb_partition.h"
 #include "wua_device.h"
@@ -30,7 +31,7 @@
 #include <sys/stat.h>
 
 WUPS_PLUGIN_NAME("WiiU USB Loader");
-WUPS_PLUGIN_DESCRIPTION("Runs games, updates and DLC from a FAT32 USB drive (folders and .wua files in usb:/wiiu/games) with the WiiU USB Loader app");
+WUPS_PLUGIN_DESCRIPTION("Runs games, updates and DLC from a FAT32 or NTFS USB drive (folders and .wua files in usb:/wiiu/games) with the WiiU USB Loader app");
 WUPS_PLUGIN_VERSION("v0.10.0"); // keep in step with the app and the release tag
 WUPS_PLUGIN_AUTHOR("sw684");
 WUPS_PLUGIN_LICENSE("GPL");
@@ -118,9 +119,8 @@ static void cleanup() {
         sWuaOpen = false;
     }
     if (sFatMounted) {
-        fatUnmount(USB_DEV);
-        // libfat's unmount doesn't call the disc interface's shutdown(), so libmocha kept this process's USB
-        // handles in its globals; the next game then reused dead handles and every raw read failed (run 14).
+        // Only the USB handles: they belong to this process (the next game reused dead ones, run 14). The mount stays
+        // until setUp() drops it, as the game's last threads may still have files open here.
         UsbLdr_usb_disc_interface.shutdown();
         sFatMounted = false;
     }
@@ -215,7 +215,8 @@ static void setUp() {
     }
     // Line 3 (optional), space-separated: "update" when the launcher used update/code, and
     // "dlc=<title id>,<version>,<group id>" when the game folder has a matching dlc/. For a WUA: "wua=<base title
-    // folder>", "update=<title folder>", the same dlc=, and "dlcdir=<title folder>".
+    // folder>", "update=<title folder>", the same dlc=, and "dlcdir=<title folder>". Also "drive=<partition>": the USB
+    // partition the app uses (usb_partition.h). Without it, the one automatic detection picks.
     if (!fgets(opts, sizeof opts, f)) opts[0] = 0;
     fclose(f);
     remove(PENDING_FILE); // one launch only
@@ -223,13 +224,14 @@ static void setUp() {
     id[strcspn(id, "\r\n")]     = 0;
     opts[strcspn(opts, "\r\n")] = 0;
     bool useUpdate = false, useDlc = false;
-    char wuaBase[64] = "", wuaUpd[64] = "", wuaDlc[64] = "";
+    char wuaBase[64] = "", wuaUpd[64] = "", wuaDlc[64] = "", drive[USB_PARTITION_TEXT] = "";
     unsigned long long dlcTid = 0;
     unsigned dlcVer = 0, dlcGroup = 0;
     for (char *save = nullptr, *tok = strtok_r(opts, " ", &save); tok; tok = strtok_r(nullptr, " ", &save)) {
         if (strcmp(tok, "update") == 0) useUpdate = true;
         else if (strncmp(tok, "update=", 7) == 0) { useUpdate = true; snprintf(wuaUpd, sizeof wuaUpd, "%s", tok + 7); }
         else if (strncmp(tok, "wua=", 4) == 0) snprintf(wuaBase, sizeof wuaBase, "%s", tok + 4);
+        else if (strncmp(tok, "drive=", 6) == 0) snprintf(drive, sizeof drive, "%s", tok + 6);
         else if (strncmp(tok, "dlcdir=", 7) == 0) snprintf(wuaDlc, sizeof wuaDlc, "%s", tok + 7);
         else if (sscanf(tok, "dlc=%llx,%u,%x", &dlcTid, &dlcVer, &dlcGroup) == 3) useDlc = true;
     }
@@ -240,17 +242,17 @@ static void setUp() {
     if (Mocha_InitLibrary() != MOCHA_RESULT_SUCCESS) { LOG("Mocha_InitLibrary failed"); return; }
     sMochaInit = true;
 
-    const DISC_INTERFACE *usb = &UsbLdr_usb_disc_interface;
-    if (!usb->startup() || !usb->isInserted()) { LOG("No USB drive"); cleanup(); return; }
     // Folder games: 1 MB cache for the FAT and small reads (directory lookups use libfat's name index). A WUA has its
     // own directory in memory and its big reads bypass the cache: 256 KB.
-    if (!usbMountFat(USB_DEV, usb, isWua ? 8 : 32)) {
-        LOG("libfat mount failed");
-        usb->shutdown();
+    usbForget(USB_DEV); // the last game's mount: this one can be on another drive
+    if (!usbMountText(USB_DEV, drive, isWua ? 8 : 32)) {
+        LOG("can't mount the USB drive (%s)", drive[0] ? drive : "automatic");
         cleanup();
         return;
     }
     sFatMounted = true;
+    LOG("USB drive: %s, %s, %u-byte sectors", usbDiscDevicePath(), ntfsIsDevice(GetDeviceOpTab(USB_DEV ":/")) ? "NTFS" : "FAT",
+        (unsigned) usbDiscSectorSize());
 
     const devoptab_t *dev = GetDeviceOpTab(USB_DEV ":/");
     if (!dev || strcmp(dev->name, USB_DEV) != 0) { LOG("devoptab for " USB_DEV " not found"); cleanup(); return; }

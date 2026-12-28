@@ -1,8 +1,9 @@
 // The game's WUA as a read-only devoptab device ("wualdr:/<title folder>/content/..."), which ContentRedirection
-// layers point at. The archive is read from the FAT32 USB drive through libfat's devoptab directly (not through
+// layers point at. The archive is read from the USB drive through libfat's (or ntfs_dev.c's) devoptab directly (not through
 // newlib's open/read): these functions run on game threads, where the plugin must not use newlib (see CLAUDE.md).
 // Everything that allocates happens in wuaDeviceOpen, on the main thread at app start.
 #include "wua_device.h"
+#include "ntfs_dev.h"
 #include "wua.h"
 #include "fat_direct.h"
 #include "wua_readahead.h"
@@ -83,7 +84,8 @@ static bool openChunk(const char *path) {
     if (sFat->fstat_r(&sFatReent, fs, &st) != 0) { sFat->close_r(&sFatReent, fs); free(fs); return false; }
     // libfat's seek walks the FAT cluster chain (~40 ms per random read in a 4 GiB chunk): map the chunk's runs of
     // sectors once (wua/fat_direct.c). Without a map, libfat's own seek and read are used.
-    if (fatMapInit(&sMap[sChunks], fs, (uint64_t) st.st_size) == 0) sMapped++;
+    // NTFS files (ntfs_dev.c) already have their runs at hand.
+    if (!ntfsIsDevice(sFat) && fatMapInit(&sMap[sChunks], fs, (uint64_t) st.st_size) == 0) sMapped++;
     sChunk[sChunks]   = fs;
     sStart[sChunks + 1] = sStart[sChunks] + (uint64_t) st.st_size;
     sChunks++;

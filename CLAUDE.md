@@ -15,7 +15,7 @@ Keep the version the same in both: `WUPS_PLUGIN_VERSION` in `src/main.cpp`, `APP
 
 ## What the plugin does
 
-- `src/main.cpp`: at app start, reads and deletes `pending.txt` (so an ordinary Daily Log start is never touched), mounts the USB drive with libfat as device `usbldr`, and adds ContentRedirection layers:
+- `src/main.cpp`: at app start, reads and deletes `pending.txt` (so an ordinary Daily Log start is never touched), mounts the USB partition the app chose (`drive=` on line 3; without it, the automatic choice) with libfat, or `ntfs_dev.c` for NTFS, as device `usbldr`, and adds ContentRedirection layers:
   - `/vol/content` -> `usb:/wiiu/games/<game>/content`, with `update/content` on top if present
   - DLC (`/vol/aoc<title id>`) -> `dlc/content`
   - `/vol/save` -> `sd:/wiiu/usbloader/saves/<id>`
