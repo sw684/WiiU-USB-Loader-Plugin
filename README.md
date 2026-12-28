@@ -21,7 +21,8 @@ to the root of the SD card (it goes to `wiiu/environments/aroma/plugins/`), then
 
 Only when the app has started a game (`sd:/wiiu/usbloader/pending.txt`); other titles are left alone:
 
-- mounts the USB drive with libfat in its own sector size, 512 or 4096 bytes (`src/usb_disc.c`, `src/usb_partition.c`);
+- mounts the USB drive chosen in the app, in its own sector size, 512 or 4096 bytes (`src/usb_disc.c`,
+  `src/usb_partition.c`): FAT32 with libfat, NTFS with a read-only reader (`src/ntfs.c`, `src/ntfs_dev.c`);
 - redirects through [ContentRedirectionModule](https://github.com/wiiu-env/ContentRedirectionModule):
   `/vol/content` to the game's `content/` (with `update/content` on top), the DLC to `dlc/content`, and
   `/vol/save` to `sd:/wiiu/usbloader/saves/<title id>`;
