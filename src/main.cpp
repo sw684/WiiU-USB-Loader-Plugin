@@ -2,7 +2,7 @@
 // When the launcher has started a WiiU USB Loader game (Daily Log as host, code served by the Mocha fork), this plugin
 // runs at that app's start and redirects:
 //   /vol/content -> usb:/wiiu/games/<game>/content   (FAT32 USB read with libfat over Mocha's raw USB access)
-//                   or <base title>/content in usb:/wiiu/wua/<archive>, decompressed here (wua_device.cpp, wua/)
+//                   or <base title>/content in usb:/wiiu/games/<archive>, decompressed here (wua_device.cpp, wua/)
 //   /vol/save    -> sd:/wiiu/usbloader/saves/<id>
 // The launcher leaves sd:/wiiu/usbloader/pending.txt (line 1: game folder or
 // archive name, line 2: id, line 3: options). The plugin deletes it
@@ -30,7 +30,7 @@
 #include <sys/stat.h>
 
 WUPS_PLUGIN_NAME("WiiU USB Loader");
-WUPS_PLUGIN_DESCRIPTION("Runs games, updates and DLC from a FAT32 USB drive (usb:/wiiu/games folders, usb:/wiiu/wua .wua files) with the WiiU USB Loader app");
+WUPS_PLUGIN_DESCRIPTION("Runs games, updates and DLC from a FAT32 USB drive (folders and .wua files in usb:/wiiu/games) with the WiiU USB Loader app");
 WUPS_PLUGIN_VERSION("v0.9.1"); // keep in step with the app and the release tag
 WUPS_PLUGIN_AUTHOR("sw684");
 WUPS_PLUGIN_LICENSE("GPL");
@@ -258,7 +258,9 @@ static void setUp() {
     const devoptab_t *crDev = &sUsbDev;
     if (isWua) {
         char path[512], err[160];
-        snprintf(path, sizeof path, USB_DEV ":/wiiu/wua/%s", game);
+        struct stat st;
+        snprintf(path, sizeof path, USB_DEV ":/wiiu/games/%s", game);
+        if (stat(path, &st) != 0) snprintf(path, sizeof path, USB_DEV ":/wiiu/wua/%s", game); // where archives went up to v0.9.1
         if (!wuaDeviceOpen(dev, path, err, sizeof err)) { LOG("can't open %s: %s", path, err); cleanup(); return; }
         sWuaOpen   = true;
         int chunks = 0, mapped = wuaDeviceMappedChunks(&chunks);
