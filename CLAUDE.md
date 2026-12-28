@@ -2,17 +2,16 @@
 
 Notes for Claude Code (and humans) working on this repo. The README covers users and building; this file covers how the plugin works and what has already been learned the hard way.
 
-## The project is three repos
+## The project is two repos
 
 | Part | Repo | Output | Installed at |
 |---|---|---|---|
 | App | sw684/WiiU-USB-Loader | `WiiUUSBLoader.wuhb` | `sd:/wiiu/apps/` |
 | Plugin (this repo) | sw684/WiiU-USB-Loader-Plugin | `WiiUUSBLoader.wps` | `sd:/wiiu/environments/aroma/plugins/` |
-| Mocha fork | sw684/MochaPayload | `00_mocha.rpx` | `sd:/wiiu/environments/aroma/modules/setup/` |
 
-The app copies the game's code to `sd:/wiiu/usbloader/cache/`, sends it to the Mocha fork, writes `sd:/wiiu/usbloader/pending.txt` (line 1: game folder name, line 2: title id) and launches Daily Log. The Mocha fork makes Daily Log run the game's code. This plugin does the rest at app start. See the app repo's CLAUDE.md for the full launch sequence.
+The app adds a small piece of code to IOSU through stock Mocha (up to v0.9.2 this was a fork of Mocha, sw684/MochaPayload), tells it where the game's code is, writes `sd:/wiiu/usbloader/pending.txt` (line 1: game folder name, line 2: title id) and launches Daily Log. The IOSU code makes Daily Log run the game's code. This plugin does the rest at app start. See the app repo's CLAUDE.md for the full launch sequence.
 
-Keep the version the same in all three: `WUPS_PLUGIN_VERSION` in `src/main.cpp`, `APP_VERSION` in the app, and the release tags.
+Keep the version the same in both: `WUPS_PLUGIN_VERSION` in `src/main.cpp`, `APP_VERSION` in the app, and the release tags.
 
 ## What the plugin does
 

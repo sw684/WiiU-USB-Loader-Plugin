@@ -9,8 +9,7 @@
 > AI-written patches ([libfat/README.md](libfat/README.md)).
 
 The Aroma plugin of [WiiU USB Loader](https://github.com/sw684/WiiU-USB-Loader): it gives the running game its files
-from the FAT32 USB drive. It needs the [app](https://github.com/sw684/WiiU-USB-Loader) and the
-[Mocha fork](https://github.com/sw684/MochaPayload); see the
+from the FAT32 USB drive. It needs the [app](https://github.com/sw684/WiiU-USB-Loader); see the
 [app's README](https://github.com/sw684/WiiU-USB-Loader#installation) for the full setup.
 
 ## Installation

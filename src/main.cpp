@@ -1,5 +1,5 @@
 // WiiU USB Loader plugin.
-// When the launcher has started a WiiU USB Loader game (Daily Log as host, code served by the Mocha fork), this plugin
+// When the launcher has started a WiiU USB Loader game (Daily Log as host, code served by the app's IOSU part), this plugin
 // runs at that app's start and redirects:
 //   /vol/content -> usb:/wiiu/games/<game>/content   (FAT32 USB read with libfat over Mocha's raw USB access)
 //                   or <base title>/content in usb:/wiiu/games/<archive>, decompressed here (wua_device.cpp, wua/)
@@ -31,7 +31,7 @@
 
 WUPS_PLUGIN_NAME("WiiU USB Loader");
 WUPS_PLUGIN_DESCRIPTION("Runs games, updates and DLC from a FAT32 USB drive (folders and .wua files in usb:/wiiu/games) with the WiiU USB Loader app");
-WUPS_PLUGIN_VERSION("v0.9.2"); // keep in step with the app and the release tag
+WUPS_PLUGIN_VERSION("v0.10.0"); // keep in step with the app and the release tag
 WUPS_PLUGIN_AUTHOR("sw684");
 WUPS_PLUGIN_LICENSE("GPL");
 
