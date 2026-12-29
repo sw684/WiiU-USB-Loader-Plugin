@@ -24,6 +24,7 @@
 #include <coreinit/time.h>
 #include <cstring>
 #include <wups.h>
+#include "read_queue.h"
 
 extern bool gUsbldrSaveRedirectActive; // freespace_hook.cpp: true while a USB game is set up
 
@@ -44,6 +45,7 @@ static void arm(const char *where) {
         sExitThread = OSGetCurrentThread();
         OSMemoryBarrier();
         sExiting = true;
+        readQueueStop();
         OSReport("[usbldr exit] guard on (%s)\n", where);
     }
 }
@@ -74,8 +76,7 @@ static void pauseThread(const char *call, const FSAsyncData *asyncData) {
 
 // Completes an async FS request with the given status, as coreinit does: the result goes to the request's message
 // queue (the app IO queue when a callback is set). The sync variants wait on such a queue too.
-static FSStatus complete(FSClient *client, FSCmdBlock *block, FSAsyncData *asyncData, FSStatus status) {
-    sCancelled = sCancelled + 1;
+FSStatus usbldrCompleteRequest(FSClient *client, FSCmdBlock *block, FSAsyncData *asyncData, FSStatus status) {
     if (!asyncData) return status;
     if (asyncData->callback && !asyncData->ioMsgQueue) asyncData->ioMsgQueue = OSGetDefaultAppIOQueue();
     if (asyncData->ioMsgQueue) {
@@ -98,13 +99,18 @@ static FSStatus complete(FSClient *client, FSCmdBlock *block, FSAsyncData *async
 #define CANCEL_IF_GUARDED(h)                                                  \
     if (guarded(h)) {                                                         \
         pauseThread(__FUNCTION__, asyncData);                                 \
-        return complete(client, block, asyncData, FS_STATUS_CANCELLED);       \
+        sCancelled = sCancelled + 1;                                          \
+        return usbldrCompleteRequest(client, block, asyncData, FS_STATUS_CANCELLED); \
     }
 
 // Not declared by wut
 extern "C" FSStatus FSIsEofAsync(FSClient *client, FSCmdBlock *block, FSFileHandle handle, FSErrorFlag errorMask, FSAsyncData *asyncData);
 extern "C" FSStatus FSRewindDirAsync(FSClient *client, FSCmdBlock *block, FSDirectoryHandle handle, FSErrorFlag errorMask, FSAsyncData *asyncData);
+extern "C" void FSCancelCommand(FSClient *client, FSCmdBlock *block);
+extern "C" void FSCancelAllCommands(FSClient *client);
 extern "C" void __PPCExit(uint32_t code);
+
+static inline bool queued(uint32_t handle) { return gUsbldrSaveRedirectActive && !sExiting && (handle & 0xF0000000) == 0x30000000; }
 
 DECL_FUNCTION(void, __PPCExit, uint32_t code) {
     arm("__PPCExit");
@@ -114,15 +120,30 @@ DECL_FUNCTION(void, __PPCExit, uint32_t code) {
 DECL_FUNCTION(FSStatus, FSReadFileGeneric, FSClient *client, FSCmdBlock *block, uint8_t *buffer, uint32_t size, uint32_t count, uint32_t pos,
               FSFileHandle handle, FSAReadFlag readFlag, FSErrorFlag errorMask, FSAsyncData *asyncData) {
     CANCEL_IF_GUARDED(handle);
+    if (queued(handle)) return readQueueRead(client, block, buffer, size, count, pos, handle, readFlag, errorMask, asyncData);
     return real_FSReadFileGeneric(client, block, buffer, size, count, pos, handle, readFlag, errorMask, asyncData);
+}
+
+void usbldrReadQueueStart() { readQueueInit(real_FSReadFileGeneric); }
+
+// These have nothing to do for reads that ContentRedirectionModule handles, but ours may still be waiting
+DECL_FUNCTION(void, FSCancelCommand, FSClient *client, FSCmdBlock *block) {
+    if (gUsbldrSaveRedirectActive && block) readQueueCancel(client, block);
+    real_FSCancelCommand(client, block);
+}
+DECL_FUNCTION(void, FSCancelAllCommands, FSClient *client) {
+    if (gUsbldrSaveRedirectActive) readQueueCancel(client, nullptr);
+    real_FSCancelAllCommands(client);
 }
 DECL_FUNCTION(FSStatus, FSWriteFileGeneric, FSClient *client, FSCmdBlock *block, const uint8_t *buffer, uint32_t size, uint32_t count, uint32_t pos,
               FSFileHandle handle, FSAWriteFlag writeFlag, FSErrorFlag errorMask, FSAsyncData *asyncData) {
     CANCEL_IF_GUARDED(handle);
+    if (queued(handle)) readQueueBefore(handle);
     return real_FSWriteFileGeneric(client, block, buffer, size, count, pos, handle, writeFlag, errorMask, asyncData);
 }
 DECL_FUNCTION(FSStatus, FSCloseFileAsync, FSClient *client, FSCmdBlock *block, FSFileHandle handle, FSErrorFlag errorMask, FSAsyncData *asyncData) {
     CANCEL_IF_GUARDED(handle);
+    if (queued(handle)) readQueueBefore(handle);
     return real_FSCloseFileAsync(client, block, handle, errorMask, asyncData);
 }
 DECL_FUNCTION(FSStatus, FSGetStatFileAsync, FSClient *client, FSCmdBlock *block, FSFileHandle handle, FSStat *stat, FSErrorFlag errorMask, FSAsyncData *asyncData) {
@@ -131,18 +152,22 @@ DECL_FUNCTION(FSStatus, FSGetStatFileAsync, FSClient *client, FSCmdBlock *block,
 }
 DECL_FUNCTION(FSStatus, FSSetPosFileAsync, FSClient *client, FSCmdBlock *block, FSFileHandle handle, uint32_t pos, FSErrorFlag errorMask, FSAsyncData *asyncData) {
     CANCEL_IF_GUARDED(handle);
+    if (queued(handle)) readQueueBefore(handle);
     return real_FSSetPosFileAsync(client, block, handle, pos, errorMask, asyncData);
 }
 DECL_FUNCTION(FSStatus, FSGetPosFileAsync, FSClient *client, FSCmdBlock *block, FSFileHandle handle, uint32_t *pos, FSErrorFlag errorMask, FSAsyncData *asyncData) {
     CANCEL_IF_GUARDED(handle);
+    if (queued(handle)) readQueueBefore(handle);
     return real_FSGetPosFileAsync(client, block, handle, pos, errorMask, asyncData);
 }
 DECL_FUNCTION(FSStatus, FSIsEofAsync, FSClient *client, FSCmdBlock *block, FSFileHandle handle, FSErrorFlag errorMask, FSAsyncData *asyncData) {
     CANCEL_IF_GUARDED(handle);
+    if (queued(handle)) readQueueBefore(handle);
     return real_FSIsEofAsync(client, block, handle, errorMask, asyncData);
 }
 DECL_FUNCTION(FSStatus, FSTruncateFileAsync, FSClient *client, FSCmdBlock *block, FSFileHandle handle, FSErrorFlag errorMask, FSAsyncData *asyncData) {
     CANCEL_IF_GUARDED(handle);
+    if (queued(handle)) readQueueBefore(handle);
     return real_FSTruncateFileAsync(client, block, handle, errorMask, asyncData);
 }
 DECL_FUNCTION(FSStatus, FSFlushFileAsync, FSClient *client, FSCmdBlock *block, FSFileHandle handle, FSErrorFlag errorMask, FSAsyncData *asyncData) {
@@ -167,6 +192,8 @@ GUARD(__PPCExit);
 // Internal coreinit functions behind every FSReadFile*/FSWriteFile* variant (same addresses as ContentRedirectionModule)
 WUPS_MUST_REPLACE_PHYSICAL_FOR_PROCESS(FSReadFileGeneric, (0x3201C400 + 0x4ecc0), (0x101C400 + 0x4ecc0), WUPS_FP_TARGET_PROCESS_GAME);
 WUPS_MUST_REPLACE_PHYSICAL_FOR_PROCESS(FSWriteFileGeneric, (0x3201C400 + 0x4eec0), (0x101C400 + 0x4eec0), WUPS_FP_TARGET_PROCESS_GAME);
+GUARD(FSCancelCommand);
+GUARD(FSCancelAllCommands);
 GUARD(FSCloseFileAsync);
 GUARD(FSGetStatFileAsync);
 GUARD(FSSetPosFileAsync);

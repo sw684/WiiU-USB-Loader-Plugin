@@ -1,0 +1,276 @@
+// To use: copy to src/timing.cpp, then
+// - main.cpp: ContentRedirection_AddDevice(usbldrTimed(crDev), &res); usbldrTimingReport() at the end of cleanup()
+// - usb_disc.c: call usbldrTimedUsb(ticks, bytes) round both FSAEx_RawReadEx calls
+// The report goes to the system log when the game ends (F: slow frame, C: slow call, P: path the game opened).
+// It can take a few seconds. game.log may miss it.
+// Diagnostic: what happens during a slow frame? Times every call ContentRedirection makes into our device, every raw USB
+// read and every file call of the game, and notes the frames that took too long. Nothing is printed until the game ends:
+// logging on game threads crashes games.
+#include <coreinit/atomic.h>
+#include <coreinit/core.h>
+#include <coreinit/filesystem.h>
+#include <coreinit/thread.h>
+#include <coreinit/time.h>
+#include <gx2/swap.h>
+#include <sys/iosupport.h>
+#include <whb/log.h>
+#include <wups.h>
+
+#include <cstdio>
+#include <cstring>
+
+extern bool gUsbldrSaveRedirectActive;
+#define LOG(FMT, ...) WHBLogPrintf("[usbldr timing] " FMT, ##__VA_ARGS__)
+
+enum Op { OPEN, CLOSE, READ, SEEK, FSTAT, STAT, DIROPEN, DIRNEXT, OPS };
+static const char *const kOps[OPS] = {"open", "close", "read", "seek", "fstat", "stat", "diropen", "dirnext"};
+enum Game { G_OPEN, G_READ, G_WRITE, G_STAT, G_DIR, G_OTHER, GAMES };
+
+// Running totals. Frames store the difference
+struct Totals {
+    int32_t us[OPS], n[OPS];
+    int32_t coreUs[3];
+    int32_t usbUs, usbN, usbKb;
+    int32_t game[GAMES], save, submitUs; // the game's own calls, those on /vol/save, and the time it spent handing them over
+};
+static Totals sNow, sLast;
+
+struct Slow { OSTime at; int32_t ms; Totals d; };
+struct Call { OSTime at; int32_t us, usbUs, kb; uint8_t op, core, prio; char path[91]; };
+struct Path { OSTime at; char kind; char path[87]; };
+static constexpr int kSlow = 600, kCalls = 700, kPaths = 700;
+static Slow sSlow[kSlow];
+static Call sCalls[kCalls];
+static Path sPaths[kPaths];
+static int32_t sSlowN, sCallN, sPathN, sFrames, sHist[8];
+static OSTime sStart, sLastSwap;
+static uint32_t sSwapCore;
+
+static int32_t us(OSTime t) { return (int32_t) OSTicksToMicroseconds(t); }
+static void add(int32_t *p, int32_t v) { OSAddAtomic((volatile int32_t *) p, v); }
+static void tail(char *out, size_t size, const char *in) { // the end of a path says more than its start
+    size_t n = strlen(in);
+    strncpy(out, n >= size ? in + n - size + 1 : in, size - 1);
+    out[size - 1] = 0;
+}
+
+// ---- raw USB reads (usb_disc.c)
+
+extern "C" void usbldrTimedUsb(int64_t ticks, uint32_t bytes) {
+    add(&sNow.usbUs, us(ticks));
+    add(&sNow.usbN, 1);
+    add(&sNow.usbKb, (int32_t) (bytes / 1024));
+}
+
+// ---- our device
+
+static const devoptab_t *sIn;
+static devoptab_t sOut;
+struct Open { void *fd; char path[91]; };
+static Open sOpen[64]; // paths of open files, to name reads. A lost race only costs a name
+
+static void note(Op op, OSTime t0, int32_t usb0, void *fd, const char *path, int32_t bytes) {
+    int32_t t = us(OSGetSystemTime() - t0);
+    uint32_t core = OSGetCoreId();
+    add(&sNow.us[op], t);
+    add(&sNow.n[op], 1);
+    add(&sNow.coreUs[core], t);
+    if (t < 4000) return;
+    int32_t i = OSAddAtomic((volatile int32_t *) &sCallN, 1);
+    Call *c = &sCalls[i % kCalls]; // the newest are kept
+    c->at = t0; c->us = t; c->usbUs = sNow.usbUs - usb0; c->kb = bytes / 1024;
+    c->op = op; c->core = (uint8_t) core; c->prio = (uint8_t) OSGetThreadPriority(OSGetCurrentThread());
+    if (!path && fd)
+        for (auto &o : sOpen) if (o.fd == fd) { path = o.path; break; }
+    tail(c->path, sizeof c->path, path ? path : "?");
+}
+#define BEGIN OSTime t0 = OSGetSystemTime(); int32_t usb0 = sNow.usbUs
+
+static int tOpen(struct _reent *r, void *fd, const char *path, int flags, int mode) {
+    BEGIN;
+    int res = sIn->open_r(r, fd, path, flags, mode);
+    if (res >= 0)
+        for (auto &o : sOpen)
+            if (!o.fd || o.fd == fd) { o.fd = fd; tail(o.path, sizeof o.path, path); break; }
+    note(OPEN, t0, usb0, fd, path, 0);
+    return res;
+}
+static int tClose(struct _reent *r, void *fd) {
+    BEGIN;
+    int res = sIn->close_r(r, fd);
+    note(CLOSE, t0, usb0, fd, nullptr, 0);
+    for (auto &o : sOpen) if (o.fd == fd) { o.fd = nullptr; break; }
+    return res;
+}
+static ssize_t tRead(struct _reent *r, void *fd, char *p, size_t n) {
+    BEGIN;
+    ssize_t res = sIn->read_r(r, fd, p, n);
+    note(READ, t0, usb0, fd, nullptr, (int32_t) res);
+    return res;
+}
+static off_t tSeek(struct _reent *r, void *fd, off_t pos, int dir) {
+    BEGIN;
+    off_t res = sIn->seek_r(r, fd, pos, dir);
+    note(SEEK, t0, usb0, fd, nullptr, 0);
+    return res;
+}
+static int tFstat(struct _reent *r, void *fd, struct stat *st) {
+    BEGIN;
+    int res = sIn->fstat_r(r, fd, st);
+    note(FSTAT, t0, usb0, fd, nullptr, 0);
+    return res;
+}
+static int tStat(struct _reent *r, const char *path, struct stat *st) {
+    BEGIN;
+    int res = sIn->stat_r(r, path, st);
+    note(STAT, t0, usb0, nullptr, path, 0);
+    return res;
+}
+static DIR_ITER *tDirOpen(struct _reent *r, DIR_ITER *ds, const char *path) {
+    BEGIN;
+    DIR_ITER *res = sIn->diropen_r(r, ds, path);
+    note(DIROPEN, t0, usb0, nullptr, path, 0);
+    return res;
+}
+static int tDirNext(struct _reent *r, DIR_ITER *ds, char *name, struct stat *st) {
+    BEGIN;
+    int res = sIn->dirnext_r(r, ds, name, st);
+    note(DIRNEXT, t0, usb0, nullptr, res == 0 ? name : "(end)", 0);
+    return res;
+}
+
+const devoptab_t *usbldrTimed(const devoptab_t *in) {
+    memset(&sNow, 0, sizeof sNow);
+    memset(&sLast, 0, sizeof sLast);
+    memset(sOpen, 0, sizeof sOpen);
+    memset(sHist, 0, sizeof sHist);
+    sSlowN = sCallN = sPathN = sFrames = 0;
+    sLastSwap = 0;
+    sStart    = OSGetSystemTime();
+    sIn  = in;
+    sOut = *in;
+    sOut.open_r = tOpen; sOut.close_r = tClose; sOut.read_r = tRead; sOut.seek_r = tSeek; sOut.fstat_r = tFstat;
+    sOut.stat_r = tStat; sOut.diropen_r = tDirOpen; sOut.dirnext_r = tDirNext;
+    return &sOut;
+}
+
+// ---- the game's own calls. The *Async functions are what the others end up in
+
+static bool on() { return gUsbldrSaveRedirectActive; }
+static void gamePath(char kind, const char *path) {
+    if (!path) return;
+    bool save = strncmp(path, "/vol/save", 9) == 0;
+    if (save) add(&sNow.save, 1);
+    int32_t i = OSAddAtomic((volatile int32_t *) &sPathN, 1);
+    Path *p        = &sPaths[i % kPaths];
+    p->at   = OSGetSystemTime();
+    p->kind = kind;
+    tail(p->path, sizeof p->path, path);
+}
+#define GAME(KIND, CALL)                                   \
+    if (!on()) return CALL;                                \
+    add(&sNow.game[KIND], 1);                              \
+    OSTime t0    = OSGetSystemTime();                      \
+    FSStatus res = CALL;                                   \
+    add(&sNow.submitUs, us(OSGetSystemTime() - t0));       \
+    return res
+
+DECL_FUNCTION(FSStatus, FSOpenFileExAsync, FSClient *c, FSCmdBlock *b, const char *path, const char *mode, FSMode cm, FSOpenFileFlags f,
+              uint32_t pre, FSFileHandle *h, FSErrorFlag e, FSAsyncData *a) {
+    if (on()) gamePath(mode && mode[0] != 'r' ? 'W' : 'o', path);
+    GAME(G_OPEN, real_FSOpenFileExAsync(c, b, path, mode, cm, f, pre, h, e, a));
+}
+DECL_FUNCTION(FSStatus, FSReadFileAsync, FSClient *c, FSCmdBlock *b, uint8_t *buf, uint32_t size, uint32_t count, FSFileHandle h, uint32_t u,
+              FSErrorFlag e, FSAsyncData *a) {
+    GAME(G_READ, real_FSReadFileAsync(c, b, buf, size, count, h, u, e, a));
+}
+DECL_FUNCTION(FSStatus, FSReadFileWithPosAsync, FSClient *c, FSCmdBlock *b, uint8_t *buf, uint32_t size, uint32_t count, uint32_t pos,
+              FSFileHandle h, uint32_t u, FSErrorFlag e, FSAsyncData *a) {
+    GAME(G_READ, real_FSReadFileWithPosAsync(c, b, buf, size, count, pos, h, u, e, a));
+}
+DECL_FUNCTION(FSStatus, FSWriteFileAsync, FSClient *c, FSCmdBlock *b, uint8_t *buf, uint32_t size, uint32_t count, FSFileHandle h, uint32_t f,
+              FSErrorFlag e, FSAsyncData *a) {
+    GAME(G_WRITE, real_FSWriteFileAsync(c, b, buf, size, count, h, f, e, a));
+}
+DECL_FUNCTION(FSStatus, FSGetStatAsync, FSClient *c, FSCmdBlock *b, const char *path, FSStat *s, FSErrorFlag e, FSAsyncData *a) {
+    if (on()) gamePath('s', path);
+    GAME(G_STAT, real_FSGetStatAsync(c, b, path, s, e, a));
+}
+DECL_FUNCTION(FSStatus, FSOpenDirAsync, FSClient *c, FSCmdBlock *b, const char *path, FSDirectoryHandle *h, FSErrorFlag e, FSAsyncData *a) {
+    if (on()) gamePath('d', path);
+    GAME(G_DIR, real_FSOpenDirAsync(c, b, path, h, e, a));
+}
+WUPS_MUST_REPLACE_FOR_PROCESS(FSOpenFileExAsync, WUPS_LOADER_LIBRARY_COREINIT, FSOpenFileExAsync, WUPS_FP_TARGET_PROCESS_GAME);
+WUPS_MUST_REPLACE_FOR_PROCESS(FSReadFileAsync, WUPS_LOADER_LIBRARY_COREINIT, FSReadFileAsync, WUPS_FP_TARGET_PROCESS_GAME);
+WUPS_MUST_REPLACE_FOR_PROCESS(FSReadFileWithPosAsync, WUPS_LOADER_LIBRARY_COREINIT, FSReadFileWithPosAsync, WUPS_FP_TARGET_PROCESS_GAME);
+WUPS_MUST_REPLACE_FOR_PROCESS(FSWriteFileAsync, WUPS_LOADER_LIBRARY_COREINIT, FSWriteFileAsync, WUPS_FP_TARGET_PROCESS_GAME);
+WUPS_MUST_REPLACE_FOR_PROCESS(FSGetStatAsync, WUPS_LOADER_LIBRARY_COREINIT, FSGetStatAsync, WUPS_FP_TARGET_PROCESS_GAME);
+WUPS_MUST_REPLACE_FOR_PROCESS(FSOpenDirAsync, WUPS_LOADER_LIBRARY_COREINIT, FSOpenDirAsync, WUPS_FP_TARGET_PROCESS_GAME);
+
+// ---- frames: the game hands each finished picture over here
+
+DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
+    if (on()) {
+        OSTime now = OSGetSystemTime();
+        sSwapCore  = OSGetCoreId();
+        if (sLastSwap) {
+            int32_t t = us(now - sLastSwap);
+            sFrames++;
+            static const int32_t kLimit[7] = {15000, 18000, 25000, 35000, 52000, 102000, 502000};
+            int k = 0;
+            while (k < 7 && t >= kLimit[k]) k++;
+            sHist[k]++;
+            Totals n = sNow;
+            if (t >= 20000) {
+                int i = sSlowN++ % kSlow;
+                Slow *s = &sSlow[i];
+                s->at = sLastSwap;
+                s->ms = t / 1000;
+                const int32_t *a = (const int32_t *) &n, *b = (const int32_t *) &sLast;
+                int32_t *d       = (int32_t *) &s->d;
+                for (size_t j = 0; j < sizeof(Totals) / 4; j++) d[j] = a[j] - b[j];
+            }
+            sLast = n;
+        }
+        sLastSwap = now;
+    }
+    real_GX2SwapScanBuffers();
+}
+WUPS_MUST_REPLACE_FOR_PROCESS(GX2SwapScanBuffers, WUPS_LOADER_LIBRARY_GX2, GX2SwapScanBuffers, WUPS_FP_TARGET_PROCESS_GAME);
+
+// ---- at the end of the game, on its main thread
+
+static double sec(OSTime t) { return (double) OSTicksToMilliseconds(t - sStart) / 1000.0; }
+
+void usbldrTimingReport() {
+    if (!sIn) return;
+    sIn = nullptr;
+    LOG("%d frames; under 15 ms %d, 15-18 %d, 18-25 %d, 25-35 %d, 35-52 %d, 52-102 %d, 102-502 %d, longer %d; frames from core %u",
+        (int) sFrames, (int) sHist[0], (int) sHist[1], (int) sHist[2], (int) sHist[3], (int) sHist[4], (int) sHist[5], (int) sHist[6],
+        (int) sHist[7], (unsigned) sSwapCore);
+    for (int i = 0; i < OPS; i++) LOG("device %s: %d calls, %d ms", kOps[i], (int) sNow.n[i], (int) sNow.us[i] / 1000);
+    LOG("on core 0/1/2: %d/%d/%d ms; USB: %d reads, %d MB, %d ms", (int) sNow.coreUs[0] / 1000, (int) sNow.coreUs[1] / 1000,
+        (int) sNow.coreUs[2] / 1000, (int) sNow.usbN, (int) sNow.usbKb / 1024, (int) sNow.usbUs / 1000);
+    LOG("game: %d opens, %d reads, %d writes, %d stats, %d dirs, %d of them on the save; %d ms handing over", (int) sNow.game[G_OPEN],
+        (int) sNow.game[G_READ], (int) sNow.game[G_WRITE], (int) sNow.game[G_STAT], (int) sNow.game[G_DIR], (int) sNow.save,
+        (int) sNow.submitUs / 1000);
+    int nf = sSlowN < kSlow ? sSlowN : kSlow, nc = sCallN < kCalls ? sCallN : kCalls, np = sPathN < kPaths ? sPathN : kPaths;
+    LOG("%d slow frames, %d slow calls, %d paths (kept %d, %d, %d)", (int) sSlowN, (int) sCallN, (int) sPathN, nf, nc, np);
+    for (int i = sSlowN - nf; i < sSlowN; i++) {
+        const Slow *s = &sSlow[i % kSlow];
+        const Totals *d = &s->d;
+        int dev = 0, calls = 0;
+        for (int j = 0; j < OPS; j++) { dev += d->us[j]; calls += d->n[j]; }
+        LOG("F %.3f %d ms | device %d calls %d ms (core %d/%d/%d) | usb %d, %d KB, %d ms | game o%d r%d w%d s%d d%d save%d %d us", sec(s->at),
+            (int) s->ms, calls, dev / 1000, (int) d->coreUs[0] / 1000, (int) d->coreUs[1] / 1000, (int) d->coreUs[2] / 1000, (int) d->usbN,
+            (int) d->usbKb, (int) d->usbUs / 1000, (int) d->game[G_OPEN], (int) d->game[G_READ], (int) d->game[G_WRITE], (int) d->game[G_STAT],
+            (int) d->game[G_DIR], (int) d->save, (int) d->submitUs);
+    }
+    for (int i = sCallN - nc; i < sCallN; i++) {
+        const Call *c = &sCalls[i % kCalls];
+        LOG("C %.3f %s %d.%d ms (usb %d) %d KB core %u prio %u %s", sec(c->at), kOps[c->op], (int) c->us / 1000, (int) c->us / 100 % 10,
+            (int) c->usbUs / 1000, (int) c->kb, c->core, c->prio, c->path);
+    }
+    for (int i = sPathN - np; i < sPathN; i++) LOG("P %.3f %c %s", sec(sPaths[i % kPaths].at), sPaths[i % kPaths].kind, sPaths[i % kPaths].path);
+    LOG("end");
+}

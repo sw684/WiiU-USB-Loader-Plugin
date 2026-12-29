@@ -3,6 +3,7 @@
 // newlib's open/read): these functions run on game threads, where the plugin must not use newlib (see CLAUDE.md).
 // Everything that allocates happens in wuaDeviceOpen, on the main thread at app start.
 #include "wua_device.h"
+#include "decode_workers.h"
 #include "ntfs_dev.h"
 #include "wua.h"
 #include "fat_direct.h"
@@ -31,6 +32,7 @@ static FatMap sMap[MAX_CHUNKS];         // fast seeks in each chunk (count 0: li
 static int sMapped = 0;
 static struct _reent sFatReent;           // libfat only sets _errno in it; used under sLock
 static Wua *sWua = nullptr;
+static bool sWorkers = false;          // big reads are decompressed by decode_workers.cpp
 static WuaReadAhead *sRA = nullptr;    // background reads for sequential streams (null: none, out of memory)
 static OSMutex sLock;
 static devoptab_t sDev;
@@ -132,16 +134,17 @@ static int devOpen(struct _reent *r, void *fileStruct, const char *path, int fla
 
 static int devClose(struct _reent *, void *) { return 0; }
 
+// The data was written by the CPU and may still be only in its cache. A real FS read leaves it in main memory
+// (IOS writes it there), and games rely on that: the GPU, DSP and video decoder read it from there, and a game may
+// invalidate the cache over the buffer, which would throw our data away. The workers do this for their blocks.
+static void flush(void *p, uint32_t size) { DCFlushRange(p, size); }
+
 static ssize_t devRead(struct _reent *r, void *fd, char *ptr, size_t len) {
     WFile *f = (WFile *) fd;
     OSLockMutex(&sLock);
     int64_t got = wuaRead(sWua, f->node, f->pos, ptr, len);
     OSUnlockMutex(&sLock);
     if (got < 0) { r->_errno = EIO; return -1; }
-    // The data was written by the CPU and may still be only in its cache. A real FS read leaves it in main memory
-    // (IOS writes it there), and games rely on that: the GPU, DSP and video decoder read it from there, and a game may
-    // invalidate the cache over the buffer, which would throw our data away.
-    if (got > 0) DCFlushRange(ptr, (uint32_t) got);
     f->pos += (uint64_t) got;
     return (ssize_t) got;
 }
@@ -260,6 +263,8 @@ bool wuaDeviceOpen(const devoptab_t *fat, const char *fatPath, char *err, size_t
                : wuaOpen(readChunks, nullptr, sStart[sChunks], 16, WUA_RAW_BATCH, err, errSize);
     if (sWua && sRA) wuaSetLimitFn(sWua, wuaReadAheadLimit); // read ahead no further than the end of the file
     if (!sWua) { wuaDeviceClose(); return false; }
+    sWorkers = decodeWorkersStart();
+    wuaSetDecodeFn(sWua, sWorkers ? decodeWorkersRun : nullptr, nullptr, flush);
 
     memset(&sDev, 0, sizeof sDev);
     sDev.name         = WUA_DEV;
@@ -318,6 +323,7 @@ void wuaDeviceReadAheadStats(bool *on, uint64_t *fromBuffer, uint64_t *direct, u
 
 void wuaDeviceClose() {
     sMergeBase[0] = sMergeUpd[0] = 0;
+    if (sWorkers) { decodeWorkersStop(); sWorkers = false; }
     if (sWua) { wuaClose(sWua); sWua = nullptr; }
     if (sRA) { wuaReadAheadDestroy(sRA); sRA = nullptr; } // joins its thread before the chunks close
     for (int i = 0; i < sChunks; i++) fatMapFree(&sMap[i]);

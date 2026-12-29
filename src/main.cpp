@@ -12,6 +12,8 @@
 #include "usb_disc.h"
 #include "usb_partition.h"
 #include "wua_device.h"
+#include "decode_workers.h"
+#include "read_queue.h"
 
 #include <content_redirection/redirection.h>
 #include <coreinit/debug.h>
@@ -61,6 +63,7 @@ void usbldrInitSaveFixes();            // freespace_hook.cpp
 // exit_guard.cpp: late calls on redirected handles while the game exits
 void usbldrExitGuardStart();
 void usbldrExitGuardEnds();
+void usbldrReadQueueStart(); // exit_guard.cpp
 void usbldrClientFixInit(); // client_fix.cpp: FS clients a game never set up
 
 // aoc_hooks.cpp: the DLC in usb:/wiiu/games/<game>/dlc, answered to the game's nn_aoc calls
@@ -116,6 +119,9 @@ static void cleanup() {
                 (unsigned long long) (fromBuffer >> 20), (unsigned long long) (direct >> 20), (unsigned long long) (ahead >> 20));
         else
             LOG("read-ahead: off (out of memory)");
+        uint32_t batches, boosts, longest;
+        decodeWorkersStats(&batches, &boosts, &longest);
+        LOG("decompression: %u big reads on the workers, %u boosted, longest %u ms", (unsigned) batches, (unsigned) boosts, (unsigned) longest);
         wuaDeviceClose();
         sWuaOpen = false;
     }
@@ -126,6 +132,9 @@ static void cleanup() {
         sFatMounted = false;
     }
     if (sMochaInit) { Mocha_DeInitLibrary(); sMochaInit = false; }
+    uint32_t reads, longest, calls, cancelled;
+    readQueueStats(&reads, &longest, &calls, &cancelled);
+    if (reads) LOG("background reads: %u, at most %u at once; %u cancel calls, %u reads cancelled", (unsigned) reads, (unsigned) longest, (unsigned) calls, (unsigned) cancelled);
 }
 
 // libfat's devoptab as ContentRedirection gets it, with two fixes. These run on game threads: no logging.
@@ -402,6 +411,7 @@ ON_APPLICATION_START() {
     sLogInit = WHBLogUdpInit();
     WHBLogCafeInit();
     usbldrClientFixInit();
+    usbldrReadQueueStart();
     setUp();
 }
 

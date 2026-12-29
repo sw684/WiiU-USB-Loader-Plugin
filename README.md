@@ -32,7 +32,9 @@ Only when the app has started a game (it leaves a note, in memory or in `sd:/wii
 - redirects through [ContentRedirectionModule](https://github.com/wiiu-env/ContentRedirectionModule):
   `/vol/content` to the game's `content/` (with `update/content` on top), the DLC to `dlc/content`, and
   `/vol/save` to `sd:/wiiu/usbloader/saves/<title id>`;
-- for a game in a `.wua` file (also in `usb:/wiiu/games/`), reads those files straight from the archive (`src/wua_device.cpp`, `wua/`);
+- for a game in a `.wua` file (also in `usb:/wiiu/games/`), reads those files straight from the archive (`src/wua_device.cpp`, `wua/`),
+  and decompresses big reads in the processor's spare time (`src/decode_workers.cpp`);
+- keeps the game's background reads in a waiting line, as ContentRedirectionModule only has room for 64 (`src/read_queue.cpp`);
 - reports the DLC as installed and owned (`src/aoc_hooks.cpp`);
 - fixes save calls that redirected saves get wrong (`src/freespace_hook.cpp`);
 - after the game exits, cancels its late file calls on USB files, which would otherwise crash with error 150-3039
