@@ -8,7 +8,9 @@ Notes for Claude Code (and humans) working on this repo. The README covers users
 |---|---|---|---|
 | App | sw684/WiiU-USB-Loader | `WiiUUSBLoader.wuhb` | `sd:/wiiu/apps/` |
 | Plugin (this repo) | sw684/WiiU-USB-Loader-Plugin | `WiiUUSBLoader.wps` | `sd:/wiiu/environments/aroma/plugins/` |
-| Stroopwafel plugin | local repo, not on GitHub yet | `5usbldr.ipx`, with the other two inside | `sd:/wiiu/ios_plugins/` |
+| Stroopwafel plugin | sw684/WiiU-USB-Loader-Stroopwafel | `5usbldr.ipx`, with the other two inside | `sd:/wiiu/ios_plugins/` |
+
+`main` of the app and the Aroma plugin is the version for Aroma only (v0.11.0) and stays as it is. The one-file version is on their `stroopwafel` branches. To release it: tag both `stroopwafel-v1.2.3` (a `v*` tag would publish a release there), then tag the Stroopwafel repo `v1.2.3`, whose workflow builds all three and publishes `5usbldr.ipx`.
 
 The app adds a small piece of code to IOSU through stock Mocha (up to v0.9.2 this was a fork of Mocha, sw684/MochaPayload), tells it where the game's code is, leaves a note in the Stroopwafel plugin's memory, or without that plugin in `sd:/wiiu/usbloader/pending.txt` (line 1: game folder name, line 2: title id) and launches Daily Log. The IOSU code makes Daily Log run the game's code. This plugin does the rest at app start. See the app repo's CLAUDE.md for the full launch sequence.
 

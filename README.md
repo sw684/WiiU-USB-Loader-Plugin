@@ -8,6 +8,10 @@
 > **AI disclosure:** the code was written by an AI (Anthropic's Claude). `libfat/` is an existing library with
 > AI-written patches ([libfat/README.md](libfat/README.md)).
 
+> [!NOTE]
+> This is the `stroopwafel` branch: the plugin that's inside the [one-file version for Stroopwafel](https://github.com/sw684/WiiU-USB-Loader-Stroopwafel). The version for
+> Aroma only is on the [`main` branch](https://github.com/sw684/WiiU-USB-Loader-Plugin/tree/main).
+
 The Aroma plugin of [WiiU USB Loader](https://github.com/sw684/WiiU-USB-Loader): it gives the running game its files
 from the USB drive (FAT32 or NTFS). It needs the [app](https://github.com/sw684/WiiU-USB-Loader); see the
 [app's README](https://github.com/sw684/WiiU-USB-Loader#installation) for the full setup.
@@ -59,7 +63,7 @@ You need [devkitPro](https://devkitpro.org/wiki/Getting_Started) and four Aroma 
    On Linux / macOS, use `sudo -E make install` if `/opt/devkitpro` isn't writable.
 4. **Build the plugin:**
    ```
-   git clone https://github.com/sw684/WiiU-USB-Loader-Plugin.git
+   git clone -b stroopwafel https://github.com/sw684/WiiU-USB-Loader-Plugin.git
    cd WiiU-USB-Loader-Plugin && make
    ```
    This produces `WiiUUSBLoader.wps`. `libfat/` is built by the Makefile.
