@@ -14,6 +14,8 @@ from the USB drive (FAT32 or NTFS). It needs the [app](https://github.com/sw684/
 
 ## Installation
 
+You don't need this file if you use the loader's one-file version for Stroopwafel (`5usbldr.ipx`), which has it inside.
+
 Unzip `WiiUUSBLoader-Plugin-<version>.zip` from the [releases](https://github.com/sw684/WiiU-USB-Loader-Plugin/releases)
 to the root of the SD card (it goes to `wiiu/environments/aroma/plugins/`), then power the console fully off and on.
 
