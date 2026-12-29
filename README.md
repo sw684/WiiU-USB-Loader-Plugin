@@ -19,7 +19,7 @@ to the root of the SD card (it goes to `wiiu/environments/aroma/plugins/`), then
 
 ## What it does
 
-Only when the app has started a game (`sd:/wiiu/usbloader/pending.txt`); other titles are left alone:
+Only when the app has started a game (it leaves a note, in memory or in `sd:/wiiu/usbloader/pending.txt`); other titles are left alone:
 
 - mounts the USB drive chosen in the app, in its own sector size, 512 or 4096 bytes (`src/usb_disc.c`,
   `src/usb_partition.c`): FAT32 with libfat, NTFS with a read-only reader (`src/ntfs.c`, `src/ntfs_dev.c`);

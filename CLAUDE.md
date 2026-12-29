@@ -9,18 +9,18 @@ Notes for Claude Code (and humans) working on this repo. The README covers users
 | App | sw684/WiiU-USB-Loader | `WiiUUSBLoader.wuhb` | `sd:/wiiu/apps/` |
 | Plugin (this repo) | sw684/WiiU-USB-Loader-Plugin | `WiiUUSBLoader.wps` | `sd:/wiiu/environments/aroma/plugins/` |
 
-The app adds a small piece of code to IOSU through stock Mocha (up to v0.9.2 this was a fork of Mocha, sw684/MochaPayload), tells it where the game's code is, writes `sd:/wiiu/usbloader/pending.txt` (line 1: game folder name, line 2: title id) and launches Daily Log. The IOSU code makes Daily Log run the game's code. This plugin does the rest at app start. See the app repo's CLAUDE.md for the full launch sequence.
+The app adds a small piece of code to IOSU through stock Mocha (up to v0.9.2 this was a fork of Mocha, sw684/MochaPayload), tells it where the game's code is, leaves a note in the Stroopwafel plugin's memory, or without that plugin in `sd:/wiiu/usbloader/pending.txt` (line 1: game folder name, line 2: title id) and launches Daily Log. The IOSU code makes Daily Log run the game's code. This plugin does the rest at app start. See the app repo's CLAUDE.md for the full launch sequence.
 
 Keep the version the same in both: `WUPS_PLUGIN_VERSION` in `src/main.cpp`, `APP_VERSION` in the app, and the release tags.
 
 ## What the plugin does
 
-- `src/main.cpp`: at app start, reads and deletes `pending.txt` (so an ordinary Daily Log start is never touched), mounts the USB partition the app chose (`drive=` on line 3; without it, the automatic choice) with libfat, or `ntfs_dev.c` for NTFS, as device `usbldr`, and adds ContentRedirection layers:
+- `src/main.cpp`: at app start, takes the launch note (`takeNote`: from `/dev/usbldr`, or else `pending.txt`) (so an ordinary Daily Log start is never touched), mounts the USB partition the app chose (`drive=` on line 3; without it, the automatic choice) with libfat, or `ntfs_dev.c` for NTFS, as device `usbldr`, and adds ContentRedirection layers:
   - `/vol/content` -> `usb:/wiiu/games/<game>/content`, with `update/content` on top if present
   - DLC (`/vol/aoc<title id>`) -> `dlc/content`
   - `/vol/save` -> `sd:/wiiu/usbloader/saves/<id>`
   It also wraps libfat's devoptab with fixes ContentRedirection needs (open returns 0, errno at end of directory, no `.`/`..` entries).
-- `src/wua_device.cpp`, `wua/`: a game from a `.wua` (pending.txt line 3 has `wua=`), in `usb:/wiiu/games/` or else the old `usb:/wiiu/wua/`. The archive is opened through libfat's devoptab and given to ContentRedirection as the read-only device `wualdr`; the layers point at `wualdr:/<title folder>/content`. Reads are serialised with an OSMutex and never allocate, so they are safe on game threads. `wua/` is identical to the app's: change both.
+- `src/wua_device.cpp`, `wua/`: a game from a `.wua` (line 3 of the note has `wua=`), in `usb:/wiiu/games/` or else the old `usb:/wiiu/wua/`. The archive is opened through libfat's devoptab and given to ContentRedirection as the read-only device `wualdr`; the layers point at `wualdr:/<title folder>/content`. Reads are serialised with an OSMutex and never allocate, so they are safe on game threads. `wua/` is identical to the app's: change both.
 - `src/aoc_hooks.cpp`: the DLC isn't installed, so `nn_aoc` is hooked to list, open and report it as purchased.
 - `src/freespace_hook.cpp`: free-space checks on `/vol/save` would hit Daily Log's real save area (Captain Toad: error 199-9998); they are answered for the SD card instead.
 - `src/exit_guard.cpp`: when a game exits, threads still running (MK8's movie player) can call FS on ContentRedirection handles after the module has stopped. The real FS treats those handles as invalid, which is always fatal (error 150-3039 style crash). The plugin hooks `__PPCExit` (it runs before Aroma's) and completes those calls as `FS_STATUS_CANCELLED`. Before that it pauses the calling game thread for up to 3 seconds (the OS normally stops all threads within about 0.1 s), because a game may use the buffer of a cancelled read: MK8's `BackgroundLoad` thread crashed 6 ms after the guard came on. That cause is likely but not proven, and the pause has not been seen working yet: look for `[usbldr exit] ... paused` in the system log.

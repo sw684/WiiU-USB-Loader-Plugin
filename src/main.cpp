@@ -4,7 +4,7 @@
 //   /vol/content -> usb:/wiiu/games/<game>/content   (FAT32 or NTFS USB drive, over Mocha's raw USB access)
 //                   or <base title>/content in usb:/wiiu/games/<archive>, decompressed here (wua_device.cpp, wua/)
 //   /vol/save    -> sd:/wiiu/usbloader/saves/<id>
-// The launcher leaves sd:/wiiu/usbloader/pending.txt (line 1: game folder or
+// The launcher leaves a note, in memory or as sd:/wiiu/usbloader/pending.txt (line 1: game folder or
 // archive name, line 2: id, line 3: options). The plugin deletes it
 // once used, so an ordinary Daily Log start is never touched.
 // Rule: nothing here that can run on a game thread may log or use printf (newlib reent crash, phase 4 run 11).
@@ -15,6 +15,7 @@
 
 #include <content_redirection/redirection.h>
 #include <coreinit/debug.h>
+#include <coreinit/ios.h>
 #include <coreinit/title.h>
 #include <fat.h>
 #include <mocha/mocha.h>
@@ -202,27 +203,59 @@ static bool dirExists(const char *path) {
     return stat(path, &st) == 0;
 }
 
+// The app's note about the game it started. The Stroopwafel plugin (5usbldr.ipx) keeps it in memory; without that, it's in
+// a file. Either way it's for one launch only. Returns false if there's none: Daily Log was started by itself.
+#define LAUNCH_MAX 1024 // USBLDR_LAUNCH_MAX in the app's ios_patch.h
+static bool takeNote(char *out) { // LAUNCH_MAX + 1 bytes
+    static uint32_t in[16] __attribute__((aligned(0x40)));
+    static char text[LAUNCH_MAX] __attribute__((aligned(0x40)));
+    size_t n = 0;
+    int fd   = IOS_Open("/dev/usbldr", (IOSOpenMode) 0);
+    if (fd >= 0) {
+        in[0]   = 0xE5; // IPC_USBLDR_TAKE_LAUNCH
+        int res = IOS_Ioctl(fd, 100, in, 4, text, sizeof text);
+        IOS_Close(fd);
+        if (res > 0 && res <= LAUNCH_MAX) n = (size_t) res;
+        else if (res != 0) LOG("launch note: error %d", res);
+    }
+    const bool memory = n != 0;
+    if (memory) memcpy(out, text, n);
+    else {
+        FILE *f = fopen(PENDING_FILE, "r");
+        if (!f) return false;
+        n = fread(out, 1, LAUNCH_MAX, f);
+        fclose(f);
+        remove(PENDING_FILE);
+    }
+    out[n] = 0;
+    LOG("launch note: %u bytes from %s (/dev/usbldr: %d)", (unsigned) n, memory ? "memory" : "pending.txt", fd);
+    return true;
+}
+
+// Cuts off the next line. Never null: at the end it's empty
+static char *nextLine(char **rest) {
+    char *line = *rest, *end = line + strcspn(line, "\n");
+    *rest = *end ? end + 1 : end;
+    *end  = 0;
+    line[strcspn(line, "\r")] = 0;
+    return line;
+}
+
 static void setUp() {
     // Only for a pending WiiU USB Loader launch.
-    FILE *f = fopen(PENDING_FILE, "r");
-    if (!f) return;
-    char game[258] = "", id[64] = "", opts[512] = ""; // 256: a 254-character name and its line end
-    if (!fgets(game, sizeof game, f) || !fgets(id, sizeof id, f)) {
-        fclose(f);
-        LOG("pending.txt malformed");
-        remove(PENDING_FILE);
-        return;
-    }
+    static char note[LAUNCH_MAX + 1];
+    if (!takeNote(note)) return;
+    // Line 1: the game's folder or archive, line 2: its id.
     // Line 3 (optional), space-separated: "update" when the launcher used update/code, and
     // "dlc=<title id>,<version>,<group id>" when the game folder has a matching dlc/. For a WUA: "wua=<base title
     // folder>", "update=<title folder>", the same dlc=, and "dlcdir=<title folder>". Also "drive=<partition>": the USB
     // partition the app uses (usb_partition.h). Without it, the one automatic detection picks.
-    if (!fgets(opts, sizeof opts, f)) opts[0] = 0;
-    fclose(f);
-    remove(PENDING_FILE); // one launch only
-    game[strcspn(game, "\r\n")] = 0;
-    id[strcspn(id, "\r\n")]     = 0;
-    opts[strcspn(opts, "\r\n")] = 0;
+    char *rest = note;
+    char game[256], id[64];
+    const int gameLen = snprintf(game, sizeof game, "%s", nextLine(&rest));
+    const int idLen   = snprintf(id, sizeof id, "%s", nextLine(&rest));
+    char *opts = nextLine(&rest);
+    if (gameLen <= 0 || gameLen >= (int) sizeof game || idLen <= 0 || idLen >= (int) sizeof id) { LOG("launch note malformed"); return; }
     bool useUpdate = false, useDlc = false;
     char wuaBase[64] = "", wuaUpd[64] = "", wuaDlc[64] = "", drive[USB_PARTITION_TEXT] = "";
     unsigned long long dlcTid = 0;
@@ -236,7 +269,7 @@ static void setUp() {
         else if (sscanf(tok, "dlc=%llx,%u,%x", &dlcTid, &dlcVer, &dlcGroup) == 3) useDlc = true;
     }
     const bool isWua = wuaBase[0] != 0;
-    if (isWua && ((useUpdate && !wuaUpd[0]) || (useDlc && !wuaDlc[0]))) { LOG("pending.txt malformed"); return; }
+    if (isWua && ((useUpdate && !wuaUpd[0]) || (useDlc && !wuaDlc[0]))) { LOG("launch note malformed"); return; }
     LOG("Pending game: %s (%s)%s%s", game, id, useUpdate ? " with update" : "", useDlc ? " with DLC" : "");
 
     if (Mocha_InitLibrary() != MOCHA_RESULT_SUCCESS) { LOG("Mocha_InitLibrary failed"); return; }
