@@ -1,0 +1,274 @@
+// Diagnostic for games that hang without an error (Mario & Sonic Sochi 2014). Test builds only.
+// To use it: copy it to src/ as .cpp, and call usbldrHangStart/Stop, usbldrHangDevice (main.cpp), usbldrHangChangeDir,
+// usbldrHangOpen, usbldrHangPath (cwd_fix.cpp) and usbldrHangAppend (exit_guard.cpp).
+//  - logs the paths the game opens, and the calls that reach our device: opens, stats, folders, and reads (start and end)
+//  - a watchdog reports every 3 s; after 6 s without any file activity it lists the game's threads: state, what they
+//    wait on, and their call stacks. At most kDumps times per game.
+// OSReport only: it's safe on game threads.
+#include <coreinit/atomic.h>
+#include <coreinit/debug.h>
+#include <coreinit/filesystem.h>
+#include <coreinit/interrupts.h>
+#include <coreinit/mutex.h>
+#include <coreinit/thread.h>
+#include <coreinit/time.h>
+#include <sys/iosupport.h>
+#include <wups.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <malloc.h>
+
+extern bool gUsbldrSaveRedirectActive;
+
+
+static constexpr int kMaxLines = 1500, kDumps = 3, kThreads = 96, kFrames = 20;
+static volatile int32_t sLines, sCalls, sInside; // sInside: calls into our device that haven't returned
+static volatile bool sStop;
+static bool line() { return OSAddAtomic(&sLines, 1) < kMaxLines; }
+static unsigned ms() { return (unsigned) OSTicksToMilliseconds(OSGetSystemTime()); }
+
+// ---- the device ContentRedirection reads from
+
+static const devoptab_t *sInner;
+static devoptab_t sOuter;
+
+struct Inside {
+    Inside() { OSAddAtomic(&sCalls, 1); OSAddAtomic(&sInside, 1); }
+    ~Inside() { OSAddAtomic(&sInside, -1); }
+};
+static int tOpen(struct _reent *r, void *fs, const char *path, int flags, int mode) {
+    Inside in;
+    int res = sInner->open_r(r, fs, path, flags, mode);
+    if (line()) OSReport("[usbldr hang] %u open %s -> %d (errno %d), file %p\n", ms(), path, res, res < 0 ? r->_errno : 0, fs);
+    return res;
+}
+static int tClose(struct _reent *r, void *fs) {
+    Inside in;
+    int res = sInner->close_r(r, fs);
+    if (line()) OSReport("[usbldr hang] %u close file %p -> %d\n", ms(), fs, res);
+    return res;
+}
+static ssize_t tRead(struct _reent *r, void *fs, char *p, size_t n) {
+    Inside in;
+    bool on = line();
+    if (on) OSReport("[usbldr hang] %u read file %p, %u bytes to %p ...\n", ms(), fs, (unsigned) n, p);
+    ssize_t res = sInner->read_r(r, fs, p, n);
+    if (on || res < 0) OSReport("[usbldr hang] %u ... file %p -> %d (errno %d)\n", ms(), fs, (int) res, res < 0 ? r->_errno : 0);
+    return res;
+}
+static int tStat(struct _reent *r, const char *path, struct stat *st) {
+    Inside in;
+    int res = sInner->stat_r(r, path, st);
+    if (line()) OSReport("[usbldr hang] %u stat %s -> %d (errno %d)\n", ms(), path, res, res < 0 ? r->_errno : 0);
+    return res;
+}
+static DIR_ITER *tDirOpen(struct _reent *r, DIR_ITER *d, const char *path) {
+    Inside in;
+    DIR_ITER *res = sInner->diropen_r(r, d, path);
+    if (line()) OSReport("[usbldr hang] %u folder %s -> %s\n", ms(), path, res ? "ok" : "failed");
+    return res;
+}
+const devoptab_t *usbldrHangDevice(const devoptab_t *inner) {
+    sInner           = inner;
+    sOuter           = *inner;
+    sOuter.open_r    = tOpen;
+    sOuter.close_r   = tClose;
+    sOuter.read_r    = tRead;
+    sOuter.stat_r    = tStat;
+    sOuter.diropen_r = tDirOpen;
+    return &sOuter;
+}
+
+// ---- what the game asks for, also outside /vol/content
+
+void usbldrHangOpen(const char *path, const char *mode, uint32_t errorMask) { // called by the hook in cwd_fix.cpp
+    OSAddAtomic(&sCalls, 1);
+    if (line()) OSReport("[usbldr hang] %u game opens %s (%s), error mask %08X\n", ms(), path ? path : "?", mode ? mode : "?", (unsigned) errorMask);
+}
+
+static volatile int32_t sPathLines;
+void usbldrHangPath(const char *call, const char *path) {
+    OSAddAtomic(&sCalls, 1);
+    if (OSAddAtomic(&sPathLines, 1) < 400) OSReport("[usbldr hang] %u game calls %s %s\n", ms(), call, path ? path : "?");
+}
+
+void usbldrHangAppend(uint32_t handle, uint32_t size, uint32_t count) {
+    OSAddAtomic(&sCalls, 1);
+    if (line()) OSReport("[usbldr hang] %u game reserves %u x %u bytes for file %08X\n", ms(), (unsigned) count, (unsigned) size, (unsigned) handle);
+}
+
+void usbldrHangChangeDir(const char *path, const char *full) {
+    OSAddAtomic(&sCalls, 1);
+    if (line()) OSReport("[usbldr hang] %u game changes to folder %s: %s\n", ms(), path, full);
+}
+
+// ---- the threads
+
+struct Seen {
+    OSThread *thread;
+    const char *name;
+    uint32_t pc, lr, entry, frame[kFrames];
+    int frames, priority, suspended;
+    uint8_t state, attr;
+    void *queue, *mutex, *owner, *fastMutex;
+};
+static Seen sSeen[kThreads];
+
+// The game's memory, and where Aroma's plugins and modules keep theirs
+static bool readable(uint32_t a) { return ((a >= 0x10000000 && a < 0x50000000) || (a >= 0x80000000 && a < 0xA0000000)) && !(a & 3); }
+
+static int collect() { // with interrupts off on this core; the others may change the list, so everything is checked
+    OSThread *t = OSGetCurrentThread();
+    for (int i = 0; i < 200 && readable((uint32_t) t->activeLink.prev); i++) t = t->activeLink.prev;
+    int n = 0;
+    for (; n < kThreads && readable((uint32_t) t) && t->tag == OS_THREAD_TAG; t = t->activeLink.next) {
+        Seen &s     = sSeen[n++];
+        s           = {};
+        s.thread    = t;
+        s.name      = t->name;
+        s.pc        = t->context.srr0;
+        s.lr        = t->context.lr;
+        s.entry     = (uint32_t) t->entryPoint;
+        s.priority  = t->priority;
+        s.suspended = t->suspendCounter;
+        s.state     = (uint8_t) t->state;
+        s.attr      = (uint8_t) t->attr;
+        s.queue     = t->queue;
+        s.mutex     = t->mutex;
+        s.fastMutex = t->fastMutex;
+        if (readable((uint32_t) t->mutex)) s.owner = t->mutex->owner;
+        const uint32_t low = (uint32_t) t->stackEnd, high = (uint32_t) t->stackStart;
+        uint32_t sp = t->context.gpr[1];
+        while (s.frames < kFrames && readable(sp) && sp >= low && sp + 8 <= high) {
+            const uint32_t next = *(uint32_t *) sp;
+            if (next <= sp || !readable(next) || next + 8 > high) break;
+            s.frame[s.frames++] = *(uint32_t *) (next + 4);
+            sp                  = next;
+        }
+    }
+    return n;
+}
+
+static void where(const char *what, uint32_t a) {
+    char name[96] = "";
+    if (a >= 0x01000000 && a < 0x10000000) OSGetSymbolName(a, name, sizeof name);
+    name[sizeof name - 1] = 0;
+    OSReport("[usbldr hang]     %s %08X %s\n", what, (unsigned) a, name);
+}
+
+static void dump() {
+    BOOL on     = OSDisableInterrupts();
+    const int n = collect();
+    OSRestoreInterrupts(on);
+    OSReport("[usbldr hang] ==== %d threads\n", n);
+    for (int i = 0; i < n; i++) {
+        const Seen &s = sSeen[i];
+        if (s.entry >= 0x80000000 || (s.name && strncmp(s.name, "{SYS", 4) == 0)) continue; // Aroma's and the system's
+        OSReport("[usbldr hang] thread %p \"%s\" state %u attr %02X prio %d suspended %d queue %p mutex %p (owner %p) fast mutex %p entry %08X\n",
+                 s.thread, s.name ? s.name : "?",
+                 s.state, s.attr, s.priority, s.suspended, s.queue, s.mutex, s.owner, s.fastMutex, (unsigned) s.entry);
+        where("at  ", s.pc);
+        where("lr  ", s.lr);
+        for (int k = 0; k < s.frames; k++) where("from", s.frame[k]);
+        OSSleepTicks(OSMillisecondsToTicks(5)); // the log has a limited speed
+    }
+    OSReport("[usbldr hang] ==== end\n");
+}
+
+// What the main thread does: this thread runs on the same core with a higher priority, so whenever it wakes up the main
+// thread is interrupted, and its state is complete. Stacks seen before are only counted.
+static void sampleMain() {
+    static constexpr int kStacks = 24, kSamples = 150;
+    static Seen seen[kStacks];
+    static int count[kStacks];
+    int stacks = 0, other = 0, waiting = 0;
+    OSThread *main = OSGetDefaultThread(1);
+    for (int i = 0; i < kSamples && !sStop; i++) {
+        OSSleepTicks(OSMicrosecondsToTicks(20000 + i * 137 % 7000)); // not in step with the picture
+        Seen s      = {};
+        BOOL on     = OSDisableInterrupts();
+        s.state     = (uint8_t) main->state;
+        s.pc        = main->context.srr0;
+        s.lr        = main->context.lr;
+        s.queue     = main->queue;
+        const uint32_t low = (uint32_t) main->stackEnd, high = (uint32_t) main->stackStart;
+        uint32_t sp = main->context.gpr[1];
+        while (s.frames < kFrames && readable(sp) && sp >= low && sp + 8 <= high) {
+            const uint32_t next = *(uint32_t *) sp;
+            if (next <= sp || !readable(next) || next + 8 > high) break;
+            s.frame[s.frames++] = *(uint32_t *) (next + 4);
+            sp                  = next;
+        }
+        OSRestoreInterrupts(on);
+        if (s.state == 4) waiting++;
+        int k = 0;
+        for (; k < stacks; k++) if (seen[k].frames == s.frames && memcmp(seen[k].frame, s.frame, sizeof s.frame) == 0) break;
+        if (k == stacks) {
+            if (stacks == kStacks) { other++; continue; }
+            seen[stacks]    = s;
+            count[stacks++] = 0;
+        }
+        count[k]++;
+    }
+    OSReport("[usbldr hang] ==== main thread %p: %d samples, %d while waiting, %d different stacks, %d more not kept\n", main, kSamples, waiting, stacks, other);
+    for (int k = 0; k < stacks; k++) {
+        OSReport("[usbldr hang] stack seen %d times, state %u, queue %p\n", count[k], seen[k].state, seen[k].queue);
+        where("at  ", seen[k].pc);
+        where("lr  ", seen[k].lr);
+        for (int f = 0; f < seen[k].frames; f++) where("from", seen[k].frame[f]);
+        OSSleepTicks(OSMillisecondsToTicks(10));
+    }
+    OSReport("[usbldr hang] ==== samples end\n");
+}
+
+// ---- watchdog
+
+static OSThread *sThread;
+static void *sStack;
+
+static int watchdog(int, void *) {
+    int32_t last = -1;
+    int quiet = 0, dumps = 0;
+    while (!sStop) {
+        for (int i = 0; i < 30 && !sStop; i++) OSSleepTicks(OSMillisecondsToTicks(100));
+        if (sStop) break;
+        const int32_t calls = sCalls;
+        if (calls != last) { last = calls; quiet = 0; continue; }
+        quiet++;
+        if (quiet == 1 || quiet % 10 == 0) OSReport("[usbldr hang] %u no file activity for %d s; %d calls so far, %d not finished\n", ms(), quiet * 3, (int) calls, (int) sInside);
+        if (dumps < kDumps && (quiet == 2 || quiet == 5 || quiet == 20)) { dumps++; sampleMain(); if (dumps == 1) dump(); }
+    }
+    return 0;
+}
+
+void usbldrHangStart() {
+    sLines  = 0;
+    sCalls  = 0;
+    sPathLines = 0;
+    sInside = 0;
+    sStop   = false;
+    sThread = (OSThread *) memalign(16, sizeof(OSThread));
+    sStack  = memalign(16, 32 * 1024);
+    if (sThread) memset(sThread, 0, sizeof *sThread);
+    if (sThread && sStack && OSCreateThread(sThread, watchdog, 0, nullptr, (uint8_t *) sStack + 32 * 1024, 32 * 1024, 2, OS_THREAD_ATTRIB_AFFINITY_CPU1)) {
+        OSSetThreadName(sThread, "usbldr watchdog");
+        OSResumeThread(sThread);
+        return;
+    }
+    free(sThread);
+    free(sStack);
+    sThread = nullptr;
+    sStack  = nullptr;
+}
+
+void usbldrHangStop() {
+    if (!sThread) return;
+    sStop = true;
+    int res;
+    OSJoinThread(sThread, &res);
+    free(sThread);
+    free(sStack);
+    sThread = nullptr;
+    sStack  = nullptr;
+}

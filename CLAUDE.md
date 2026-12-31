@@ -29,6 +29,17 @@ Keep the version the same in all: `WUPS_PLUGIN_VERSION` in `src/main.cpp`, `APP_
 - `src/aoc_hooks.cpp`: the DLC isn't installed, so `nn_aoc` is hooked to list, open and report it as purchased.
 - `src/freespace_hook.cpp`: free-space checks on `/vol/save` would hit Daily Log's real save area (Captain Toad: error 199-9998); they are answered for the SD card instead.
 - `src/exit_guard.cpp`: when a game exits, threads still running (MK8's movie player) can call FS on ContentRedirection handles after the module has stopped. The real FS treats those handles as invalid, which is always fatal (error 150-3039 style crash). The plugin hooks `__PPCExit` (it runs before Aroma's) and completes those calls as `FS_STATUS_CANCELLED`. Before that it pauses the calling game thread for up to 3 seconds (the OS normally stops all threads within about 0.1 s), because a game may use the buffer of a cancelled read: MK8's `BackgroundLoad` thread crashed 6 ms after the guard came on. That cause is likely but not proven, and the pause has not been seen working yet: look for `[usbldr exit] ... paused` in the system log.
+  Also in there, as ContentRedirectionModule lacks it or does it differently:
+  - The callback of a close is held back until the call has returned. The module answers sooner than the real FS ever
+    does, and Mario & Sonic Sochi 2014 then waited forever.
+  - `FSAppendFile` on our files answers OK (it only reserves space). It went to the real FS: error 150-3039 in GAME & WARIO.
+  - `FSRollbackQuota` on `/vol/save` answers OK. Not seen used by a game yet.
+- `src/cwd_fix.cpp`, `cwd_path.h`: follows each FS client's current folder, and gives the module full, clean paths. It
+  only compares how a path begins, so moves into a subfolder (Call of Duty: Ghosts), `..` and a leading `//` (Just Dance 4)
+  missed the USB drive.
+- `src/relaunch.cpp`, `relaunch_args.h`: games that start themselves again (`SYSRelaunchTitle`; Black Ops II and Ghosts for
+  multiplayer, SteamWorld Collection for the picked game). The Stroopwafel plugin is told first (`IPC_USBLDR_RELAUNCH`), and
+  serves the same game to that start, with the new arguments. A game may ask twice (SteamWorld): the last one counts.
 - `src/client_fix.cpp`: WayForward's engine (both Shantae games) sets up its file system only if `FSGetClientNum()` is 0; in an Aroma game process plugins and modules already have FS clients, so the game skipped adding its own clients and command blocks and later crashed (Half-Genie Hero: jump to address 0 in ContentRedirection's IO thread, hang on exit; Risky's Revenge: error 150-3030). While a USB game is set up, `FSGetClientNum` counts only clients in the game's own memory.
 - `src/usb_disc.*`, `usb_partition.*` and `libfat/`: identical copies of the app's. Change both repos.
 - `debug/*.disabled`: tracing hooks used during development; rename to `.cpp` under `src/` to use them.

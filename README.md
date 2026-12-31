@@ -37,6 +37,8 @@ Only when the app has started a game (it leaves a note, in memory or in `sd:/wii
 - keeps the game's background reads in a waiting line, as ContentRedirectionModule only has room for 64 (`src/read_queue.cpp`);
 - reports the DLC as installed and owned (`src/aoc_hooks.cpp`);
 - fixes save calls that redirected saves get wrong (`src/freespace_hook.cpp`);
+- fixes paths and calls that ContentRedirectionModule handles differently from the console (`src/cwd_fix.cpp`, `src/exit_guard.cpp`);
+- lets a game start itself again, for example for multiplayer (`src/relaunch.cpp`; needs the Stroopwafel plugin);
 - after the game exits, cancels its late file calls on USB files, which would otherwise crash with error 150-3039
   (`src/exit_guard.cpp`).
 

@@ -14,6 +14,7 @@
 #include <wups.h>
 
 extern bool gUsbldrSaveRedirectActive; // freespace_hook.cpp: true while a USB game is set up
+void usbldrCwdForget(FSClient *client); // cwd_fix.cpp
 
 static int32_t sGameClients = 0; // FS clients in game memory added since this app started
 
@@ -29,6 +30,7 @@ void usbldrClientFixInit() { __atomic_store_n(&sGameClients, 0, __ATOMIC_SEQ_CST
 // FSAddClient goes through FSAddClientEx, so only that one is counted.
 DECL_FUNCTION(FSStatus, FSAddClientEx, FSClient *client, uint32_t attachFlags, FSErrorFlag errorMask) {
     FSStatus res = real_FSAddClientEx(client, attachFlags, errorMask);
+    if (res == FS_STATUS_OK) usbldrCwdForget(client);
     if (res == FS_STATUS_OK && inGameMemory(client)) {
         __atomic_fetch_add(&sGameClients, 1, __ATOMIC_SEQ_CST);
     }
@@ -37,6 +39,7 @@ DECL_FUNCTION(FSStatus, FSAddClientEx, FSClient *client, uint32_t attachFlags, F
 
 DECL_FUNCTION(FSStatus, FSDelClient, FSClient *client, FSErrorFlag errorMask) {
     FSStatus res = real_FSDelClient(client, errorMask);
+    if (res == FS_STATUS_OK) usbldrCwdForget(client);
     if (res == FS_STATUS_OK && inGameMemory(client) && __atomic_load_n(&sGameClients, __ATOMIC_SEQ_CST) > 0) {
         __atomic_fetch_sub(&sGameClients, 1, __ATOMIC_SEQ_CST);
     }

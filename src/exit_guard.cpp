@@ -15,6 +15,7 @@
 // on). So a game thread that makes such a call is first paused: the OS stops all remaining threads about 0.1 s later.
 // Only if the process is still there after PAUSE_MS (the exit may be waiting for that thread) is the call cancelled.
 // Not paused: the exiting thread itself, and calls with a callback (they may come from the thread that runs callbacks).
+#include <coreinit/atomic.h>
 #include <coreinit/cache.h>
 #include <coreinit/debug.h>
 #include <coreinit/filesystem.h>
@@ -34,10 +35,13 @@ static OSThread *volatile sExitThread = nullptr; // the thread that runs the exi
 
 #define PAUSE_MS 3000
 
+static void resetCloses();
+
 void usbldrExitGuardStart() {
     sExiting    = false;
     sCancelled  = 0;
     sExitThread = nullptr;
+    resetCloses();
 }
 
 static void arm(const char *where) {
@@ -141,10 +145,103 @@ DECL_FUNCTION(FSStatus, FSWriteFileGeneric, FSClient *client, FSCmdBlock *block,
     if (queued(handle)) readQueueBefore(handle);
     return real_FSWriteFileGeneric(client, block, buffer, size, count, pos, handle, writeFlag, errorMask, asyncData);
 }
+// ContentRedirectionModule does the work on a thread of the highest priority on the caller's core, so the callback of a
+// close (which takes no time) runs before FSCloseFileAsync has returned. The real FS never answers that fast, and Mario &
+// Sonic Sochi 2014 relies on it: it notes that it waits for the close only after the call has returned, and the callback
+// clears that note. Too early, and the game waited forever on its first screen. So the callback is held back until the
+// call has returned and the caller has had a moment to go on.
+#define CLOSE_AFTER_US 100
+#define CLOSE_MAX_MS   100
+enum { CLOSE_FREE, CLOSE_CALLED, CLOSE_RETURNED };
+struct LateClose {
+    volatile uint32_t state;
+    FSAsyncCallback callback;
+    uint32_t param;
+};
+static LateClose sClose[64];
+
+static void resetCloses() { for (auto &c : sClose) c.state = CLOSE_FREE; }
+
+static LateClose *takeClose() { // nullptr if all are in use: then without the delay
+    for (auto &c : sClose) if (OSCompareAndSwapAtomic(&c.state, CLOSE_FREE, CLOSE_CALLED)) return &c;
+    return nullptr;
+}
+
+static void closeDone(FSClient *client, FSCmdBlock *block, FSStatus status, uint32_t param) { // on the callback thread
+    auto *c             = (LateClose *) param;
+    const auto callback = c->callback;
+    const uint32_t arg  = c->param;
+    for (int i = 0; c->state != CLOSE_RETURNED && i < CLOSE_MAX_MS * 1000 / CLOSE_AFTER_US; i++) OSSleepTicks(OSMicrosecondsToTicks(CLOSE_AFTER_US));
+    OSSleepTicks(OSMicrosecondsToTicks(CLOSE_AFTER_US));
+    if (c->state == CLOSE_RETURNED) c->state = CLOSE_FREE; // otherwise never used again: the caller will still write to it
+    callback(client, block, status, arg);
+}
+
 DECL_FUNCTION(FSStatus, FSCloseFileAsync, FSClient *client, FSCmdBlock *block, FSFileHandle handle, FSErrorFlag errorMask, FSAsyncData *asyncData) {
     CANCEL_IF_GUARDED(handle);
-    if (queued(handle)) readQueueBefore(handle);
-    return real_FSCloseFileAsync(client, block, handle, errorMask, asyncData);
+    if (!queued(handle)) return real_FSCloseFileAsync(client, block, handle, errorMask, asyncData);
+    readQueueBefore(handle);
+    LateClose *c = asyncData && asyncData->callback ? takeClose() : nullptr;
+    if (!c) return real_FSCloseFileAsync(client, block, handle, errorMask, asyncData);
+    c->callback      = asyncData->callback;
+    c->param         = asyncData->param;
+    FSAsyncData mine = *asyncData;
+    mine.callback    = closeDone;
+    mine.param       = (uint32_t) c;
+    FSStatus status  = real_FSCloseFileAsync(client, block, handle, errorMask, &mine);
+    if (status != FS_STATUS_OK) c->state = CLOSE_FREE; // refused: there is no callback
+    else {
+        OSMemoryBarrier();
+        c->state = CLOSE_RETURNED;
+    }
+    return status;
+}
+// Completes a request that needs no work, with its callback not before the call has returned, as for a close.
+static FSStatus completeLater(FSClient *client, FSCmdBlock *block, FSAsyncData *asyncData, FSStatus result) {
+    LateClose *c = asyncData && asyncData->callback ? takeClose() : nullptr;
+    if (!c) return usbldrCompleteRequest(client, block, asyncData, result);
+    c->callback      = asyncData->callback;
+    c->param         = asyncData->param;
+    FSAsyncData mine = *asyncData;
+    mine.callback    = closeDone;
+    mine.param       = (uint32_t) c;
+    FSStatus status  = usbldrCompleteRequest(client, block, &mine, result);
+    OSMemoryBarrier();
+    c->state = CLOSE_RETURNED;
+    return status;
+}
+
+// Reserves space at the end of a file. ContentRedirectionModule doesn't implement it, so it went to the real FS, which
+// doesn't know the handle: GAME & WARIO does this for a new save, and got error 150-3039. It's only a reservation: the
+// game writes the data itself, and the file on the SD card grows then. The answer is the count, as from the real FS.
+extern "C" FSStatus FSAppendFile(FSClient *client, FSCmdBlock *block, uint32_t size, uint32_t count, FSFileHandle handle, FSErrorFlag errorMask);
+extern "C" FSStatus FSAppendFileAsync(FSClient *client, FSCmdBlock *block, uint32_t size, uint32_t count, FSFileHandle handle, FSErrorFlag errorMask, FSAsyncData *asyncData);
+
+DECL_FUNCTION(FSStatus, FSAppendFile, FSClient *client, FSCmdBlock *block, uint32_t size, uint32_t count, FSFileHandle handle, FSErrorFlag errorMask) {
+    if (!queued(handle)) return real_FSAppendFile(client, block, size, count, handle, errorMask);
+    return (FSStatus) count;
+}
+DECL_FUNCTION(FSStatus, FSAppendFileAsync, FSClient *client, FSCmdBlock *block, uint32_t size, uint32_t count, FSFileHandle handle, FSErrorFlag errorMask, FSAsyncData *asyncData) {
+    CANCEL_IF_GUARDED(handle);
+    if (!queued(handle)) return real_FSAppendFileAsync(client, block, size, count, handle, errorMask, asyncData);
+    return completeLater(client, block, asyncData, (FSStatus) count);
+}
+// Undoes what was written to the save since the last flush. Daily Log has no such save folder, so the real FS would answer
+// NOT_FOUND, which ends in an error screen, as it did for FSFlushQuota (150-3032). Files on the SD card are written
+// for good, so there's nothing to undo. nn_save's SAVERollbackQuota ends up here too.
+extern "C" FSStatus FSRollbackQuota(FSClient *client, FSCmdBlock *block, const char *path, FSErrorFlag errorMask);
+extern "C" FSStatus FSRollbackQuotaAsync(FSClient *client, FSCmdBlock *block, const char *path, FSErrorFlag errorMask, FSAsyncData *asyncData);
+static bool isSavePath(const char *path) { return gUsbldrSaveRedirectActive && path && strncmp(path, "/vol/save", 9) == 0; }
+
+DECL_FUNCTION(FSStatus, FSRollbackQuota, FSClient *client, FSCmdBlock *block, const char *path, FSErrorFlag errorMask) {
+    if (!isSavePath(path)) return real_FSRollbackQuota(client, block, path, errorMask);
+    OSReport("[usbldr save] rollback of %s: nothing to undo\n", path);
+    return FS_STATUS_OK;
+}
+DECL_FUNCTION(FSStatus, FSRollbackQuotaAsync, FSClient *client, FSCmdBlock *block, const char *path, FSErrorFlag errorMask, FSAsyncData *asyncData) {
+    if (!isSavePath(path)) return real_FSRollbackQuotaAsync(client, block, path, errorMask, asyncData);
+    OSReport("[usbldr save] rollback of %s: nothing to undo\n", path);
+    return completeLater(client, block, asyncData, FS_STATUS_OK);
 }
 DECL_FUNCTION(FSStatus, FSGetStatFileAsync, FSClient *client, FSCmdBlock *block, FSFileHandle handle, FSStat *stat, FSErrorFlag errorMask, FSAsyncData *asyncData) {
     CANCEL_IF_GUARDED(handle);
@@ -195,6 +292,10 @@ WUPS_MUST_REPLACE_PHYSICAL_FOR_PROCESS(FSWriteFileGeneric, (0x3201C400 + 0x4eec0
 GUARD(FSCancelCommand);
 GUARD(FSCancelAllCommands);
 GUARD(FSCloseFileAsync);
+GUARD(FSAppendFile);
+GUARD(FSAppendFileAsync);
+GUARD(FSRollbackQuota);
+GUARD(FSRollbackQuotaAsync);
 GUARD(FSGetStatFileAsync);
 GUARD(FSSetPosFileAsync);
 GUARD(FSGetPosFileAsync);
