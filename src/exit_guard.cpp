@@ -20,7 +20,10 @@
 #include <coreinit/debug.h>
 #include <coreinit/filesystem.h>
 #include <coreinit/filesystem_fsa.h>
+#include <coreinit/interrupts.h>
+#include <coreinit/memorymap.h>
 #include <coreinit/messagequeue.h>
+#include <coreinit/scheduler.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <cstring>
@@ -35,28 +38,87 @@ static OSThread *volatile sExitThread = nullptr; // the thread that runs the exi
 
 #define PAUSE_MS 3000
 
+static OSThread *sStopped[5]; // the game's threads that were told to stop (stopLeftBehind)
+static int sStoppedCount = 0;
+
 static void resetCloses();
 
 void usbldrExitGuardStart() {
     sExiting    = false;
     sCancelled  = 0;
     sExitThread = nullptr;
+    sStoppedCount = 0;
     resetCloses();
+}
+
+// Nintendo's web framework (about 120 eShop games) ends with some of its threads still running, and says so itself:
+// "Thread still registered: 'PlatformInputAppStateListenerThread'". That one wakes up regularly and locks a mutex of
+// libshim, whose data is gone by then: BLOK DROP U crashed 48 ms after main() had returned. Normally the OS has stopped it
+// before that, but leaving takes longer with Aroma. So it's suspended here, with the others of its kind, which depend on the
+// extensions a game uses. No other threads: one that the rest of the exit waits for must go on.
+static const char *const sLeftBehind[] = {
+    "PlatformInputAppStateListenerThread", // 120 games
+    "MiiverseAppStateListenerThread",      // 21
+    "GameServerAppStateListenerThread",    // 8
+    "MiiAppStateListenerThread",           // 7
+    "ECDKAppStateListenerThread",          // 1
+};
+
+// Leaves each of them a request to suspend itself, which a thread looks for first thing when it locks a mutex, before it
+// touches that mutex. This is what OSSuspendThread does, but that also waits until the thread has woken up and seen the
+// request, up to 0.3 s: while it waited for the first thread, the second one crashed (Mario vs. Donkey Kong: Tipping Stars).
+static void stopLeftBehind() {
+    static OSThread *all[128]; // only used by the thread that runs the exit
+    int count        = 0;
+    OSThread *self   = OSGetCurrentThread();
+    BOOL interrupts  = OSDisableInterrupts(); // no thread switch on this core while it holds the lock
+    __OSLockScheduler(self);                  // the list doesn't change meanwhile
+    for (int back = 0; back < 2; back++)
+        for (OSThread *t = back ? self->activeLink.prev : self->activeLink.next; t && t != self && t->tag == OS_THREAD_TAG && count < 128;
+             t = back ? t->activeLink.prev : t->activeLink.next)
+            all[count++] = t;
+    __OSUnlockScheduler(self);
+    OSRestoreInterrupts(interrupts);
+
+    sStoppedCount = 0;
+    for (int i = 0; i < count; i++) {
+        const char *its = all[i]->name;
+        if (!its || !OSIsAddressValid((uint32_t) its)) continue;
+        for (const char *name : sLeftBehind)
+            if (strcmp(its, name) == 0 && sStoppedCount < 5) sStopped[sStoppedCount++] = all[i];
+    }
+    if (!sStoppedCount) return;
+
+    interrupts = OSDisableInterrupts();
+    __OSLockScheduler(self);
+    for (int i = 0; i < sStoppedCount; i++) {
+        OSThread *t = sStopped[i];
+        if (t->tag != OS_THREAD_TAG || t->state == OS_THREAD_STATE_NONE || t->state == OS_THREAD_STATE_MORIBUND) continue; // ended just now
+        if (t->requestFlag != OS_THREAD_REQUEST_NONE || t->suspendCounter > 0) continue; // already going
+        t->needSuspend++;
+        t->requestFlag = OS_THREAD_REQUEST_SUSPEND;
+    }
+    __OSUnlockScheduler(self);
+    OSRestoreInterrupts(interrupts);
 }
 
 static void arm(const char *where) {
     if (!sExiting && gUsbldrSaveRedirectActive) {
+        stopLeftBehind(); // first: it can be a matter of milliseconds
         sExitThread = OSGetCurrentThread();
         OSMemoryBarrier();
         sExiting = true;
         readQueueStop();
         OSReport("[usbldr exit] guard on (%s)\n", where);
+        for (int i = 0; i < sStoppedCount; i++) OSReport("[usbldr exit] \"%s\" asked to stop\n", sStopped[i]->name);
     }
 }
 
 // Called from the plugin's application-ends hook, before it removes its layers.
 void usbldrExitGuardEnds() {
     arm("application ends");
+    for (int i = 0; i < sStoppedCount; i++)
+        OSReport("[usbldr exit] \"%s\" %s\n", sStopped[i]->name, sStopped[i]->suspendCounter > 0 ? "has stopped" : "hasn't woken up since");
     if (sCancelled) OSReport("[usbldr exit] %u late calls on redirected files cancelled so far\n", (unsigned) sCancelled);
 }
 
